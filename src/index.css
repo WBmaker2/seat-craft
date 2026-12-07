@@ -1,0 +1,109 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --surface-paper: #f6f4ee;
+    --surface-card: #ffffff;
+    --surface-chalk: #1f4a3c;
+    --surface-chalk-deep: #15352b;
+    --ink-primary: #18221e;
+    --ink-secondary: #4e5e57;
+    --border-subtle: #dedad0;
+    --accent-sage: #15803d;
+    --accent-amber: #b45309;
+    --accent-crimson: #dc2626;
+    font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont,
+      "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  }
+
+  body {
+    background-color: var(--surface-paper);
+    color: var(--ink-primary);
+    caret-color: var(--surface-chalk);
+    margin: 0;
+  }
+
+  /* Custom refined scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #c5c0b4 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #c5c0b4;
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid #1f4a3c;
+    outline-offset: 2px;
+  }
+}
+
+/* Native <dialog> modern top-layer & scroll-chaining containment */
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  max-width: min(92vw, 760px);
+  max-height: 90vh;
+}
+
+dialog::backdrop {
+  background: rgba(15, 29, 24, 0.45);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog[data-drawer="right"]:modal {
+  margin: 0 0 0 auto;
+  height: 100vh;
+  max-height: 100vh;
+  max-width: min(94vw, 440px);
+  width: 100%;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean A4 Print Layout */
+@media print {
+  @page {
+    size: A4 landscape;
+    margin: 10mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-board-wrapper {
+    width: 100% !important;
+    max-width: none !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+  }
+}
