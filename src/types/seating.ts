@@ -1,11 +1,20 @@
-export type LayoutMode = 'PAIR_COLUMNS' | 'GROUPS' | 'U_SHAPE' | 'CUSTOM';
+export type LayoutMode = 'PAIR_COLUMNS' | 'GROUPS' | 'U_SHAPE' | 'EXAM' | 'CUSTOM';
 
 export type ConstraintType =
   | 'PIN_ROWS'
+  | 'PIN_ZONE'
   | 'SEPARATE_PAIR'
   | 'PAIR_TOGETHER'
   | 'NO_REPEAT_PARTNER'
   | 'BALANCE_GROUP';
+
+export type SeatZoneType = 'WINDOW' | 'AISLE' | 'CENTER' | 'EXCLUDE_WINDOW' | 'FRONT_CENTER';
+
+export type SeatZonePreference = 'FRONT' | 'MIDDLE' | 'BACK' | 'WINDOW' | 'CENTER' | 'AISLE' | '';
+
+export type ExportTheme = 'CLASSIC' | 'PASTEL' | 'MONO';
+
+export type SchoolLevelPreset = 'ELEMENTARY_LOWER' | 'ELEMENTARY_UPPER' | 'MIDDLE_HIGH_EXAM';
 
 export type ConstraintPriority = 'HARD' | 'SOFT';
 
@@ -51,6 +60,10 @@ export interface ClassroomLayout {
 export interface ConstraintParams {
   /** 1-indexed allowed row numbers for PIN_ROWS */
   rows?: number[];
+  /** Zone rule for PIN_ZONE (window/aisle/center/exclude-window/front-center) */
+  zone?: SeatZoneType;
+  /** Optional explicit 1-indexed allowed column numbers for PIN_ZONE */
+  cols?: number[];
   /** Minimum Chebyshev/Manhattan distance for SEPARATE_PAIR (default 1 = not adjacent) */
   minDistance?: number;
   /** Whether diagonal adjacency counts as violation for SEPARATE_PAIR (default true) */
@@ -83,6 +96,10 @@ export interface LocalStudentEntry {
   genderTag?: 'M' | 'F' | '';
   /** Anonymous trait tag: e.g., 'leader' | 'helper' | '' */
   traitTag?: 'leader' | 'helper' | '';
+  /** Whether this student number is absent / transferred out (excluded from solving) */
+  absent?: boolean;
+  /** Optional anonymous seat zone preference (1st choice) */
+  preferredZone?: SeatZonePreference;
 }
 
 export type LocalRosterMap = Record<number, LocalStudentEntry>;
@@ -93,6 +110,7 @@ export type AnonBalanceTagMap = Record<
   {
     genderTag?: 'M' | 'F';
     traitTag?: 'leader' | 'helper';
+    preferredZone?: Exclude<SeatZonePreference, ''>;
   }
 >;
 
@@ -230,6 +248,46 @@ export interface SeatCraftBackupPayload {
   seatingHistory: PreviousAssignmentRecord[];
   roles: ClassroomRole[];
   roleHistory: RoleHistoryRecord[];
+  rolePreferences?: RolePreferenceMap;
+}
+
+/** Map of anonId -> ordered list of preferred roleIds ([1st, 2nd, 3rd]) */
+export type RolePreferenceMap = Record<number, string[]>;
+
+export interface RolePreferenceSatisfaction {
+  totalWithPrefs: number;
+  firstChoiceCount: number;
+  top3ChoiceCount: number;
+  firstChoiceRate: number;
+  top3ChoiceRate: number;
+}
+
+export interface CandidateComparisonMetric {
+  planId: 'A' | 'B' | 'C';
+  title: string;
+  hardViolations: number;
+  softScore: number;
+  /** Percentage of students who moved seats compared to most recent saved month (null if no history) */
+  seatMoveRate: number | null;
+  /** Percentage of current partner pairs that are brand new vs last month (null if no history) */
+  newPartnerRate: number | null;
+  /** Count of groups meeting gender & leader balance */
+  balancedGroupCount: number;
+  totalGroupCount: number;
+  /** Percentage of students with preferredZone whose zone preference was satisfied (null if none set) */
+  zonePrefSatisfactionRate: number | null;
+}
+
+export interface PerturbationSolveResult {
+  feasible: boolean;
+  assignments: Record<string, number>;
+  verification: VerificationResult | null;
+  unchangedCount: number;
+  movedCount: number;
+  movedStudentIds: number[];
+  conflicts: ConflictDiagnosis[];
+  addedConstraints: SeatingConstraint[];
+  notice: string;
 }
 
 export interface ClassProfileMeta {

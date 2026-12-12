@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
+  CandidateComparisonMetric,
   ClassProfileMeta,
   ClassroomLayout,
   ClassroomRole,
@@ -14,7 +15,10 @@ import type {
   PreviousAssignmentRecord,
   RoleFairnessReport,
   RoleHistoryRecord,
+  RolePreferenceMap,
+  RolePreferenceSatisfaction,
   RoleVerificationResult,
+  SchoolLevelPreset,
   SeatCraftBackupPayload,
   SeatingCandidate,
   SeatingConstraint,
@@ -23,6 +27,7 @@ import type {
 } from '../types/seating';
 import {
   createPresetLayout,
+  createSchoolLevelLayout,
   extractPartnersAndGroups,
   getActiveSeats,
   paintSeatGroup,
@@ -30,13 +35,17 @@ import {
   toggleLayoutAisle,
 } from '../services/layout/layoutPresets';
 import { extractAnonBalanceTags } from '../services/privacy/localNameMapper';
-import { verifySeating } from '../services/solver/constraintVerifier';
+import {
+  computeCandidateComparisonMetrics,
+  verifySeating,
+} from '../services/solver/constraintVerifier';
 import {
   computeRoleFairnessReport,
   computeSeatingFairnessReport,
 } from '../services/solver/fairnessAnalytics';
 import { computeGroupBalanceStats } from '../services/solver/groupStats';
 import {
+  computeRolePreferenceSatisfaction,
   createRolesScaledToCount,
   scaleRoleCapacitiesToCount,
   solveRoleAssignments,
@@ -44,8 +53,10 @@ import {
 } from '../services/solver/roleSolver';
 import {
   parseConstraintsPipeline,
+  refineSeatingWithInstruction,
   solveSeatingPipeline,
 } from '../services/gemini/seatingPipeline';
+import { downloadEncryptedBackup } from '../services/storage/encryptedBackup';
 import {
   appendAssignmentHistory,
   appendRoleHistory,
@@ -63,6 +74,7 @@ import {
   loadLocalRoster,
   loadLockedSeats,
   loadRoleHistory,
+  loadRolePreferences,
   loadSavedConstraints,
   loadSavedLayout,
   loadSavedRoles,
@@ -76,6 +88,7 @@ import {
   saveLocalRoster,
   saveLockedSeats,
   saveRoleHistory,
+  saveRolePreferences,
   saveRoles,
   saveStudentCount,
   setActiveProfileId as persistActiveProfileId,
@@ -106,6 +119,7 @@ function loadProfileSnapshot(profileId: string, fallbackClassName: string) {
   const history = loadAssignmentHistory(profileId);
   const roles = loadSavedRoles(profileId) ?? createRolesScaledToCount(count);
   const roleHistory = loadRoleHistory(profileId);
+  const rolePreferences = loadRolePreferences(profileId);
   const fairnessRotation = loadFairnessRotationEnabled(profileId);
 
   return {
@@ -117,6 +131,7 @@ function loadProfileSnapshot(profileId: string, fallbackClassName: string) {
     history,
     roles,
     roleHistory,
+    rolePreferences,
     fairnessRotation,
   };
 }
@@ -158,10 +173,15 @@ export function useSeatingBoard() {
   const [solveNotice, setSolveNotice] = useState<string | undefined>(undefined);
   const [isSolving, setIsSolving] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
+  const [isRefining, setIsRefining] = useState(false);
+  const [lastPerturbationNotice, setLastPerturbationNotice] = useState<string | null>(null);
 
   // 1-Student-1-Role state
   const [roles, setRolesState] = useState<ClassroomRole[]>(initialSnap.roles);
   const [roleHistory, setRoleHistoryState] = useState<RoleHistoryRecord[]>(initialSnap.roleHistory);
+  const [rolePreferences, setRolePreferencesState] = useState<RolePreferenceMap>(
+    initialSnap.rolePreferences,
+  );
   const [roleAssignments, setRoleAssignments] = useState<Record<number, string>>({});
   const [pinnedRoles, setPinnedRoles] = useState<Record<number, string>>({});
   const [excludedRoles, setExcludedRoles] = useState<Record<number, string[]>>({});
@@ -179,6 +199,14 @@ export function useSeatingBoard() {
     () => Array.from({ length: studentCount }, (_, i) => i + 1),
     [studentCount],
   );
+
+  /** Active student numbers excluding transferred/absent numbers */
+  const activeStudentIds = useMemo(
+    () => studentIds.filter((id) => !roster[id]?.absent),
+    [roster, studentIds],
+  );
+
+  const absentCount = studentIds.length - activeStudentIds.length;
 
   const anonTags = useMemo(() => extractAnonBalanceTags(roster), [roster]);
 
@@ -200,6 +228,10 @@ export function useSeatingBoard() {
   useEffect(() => saveLockedSeats(lockedSeats, activeProfileId), [lockedSeats, activeProfileId]);
   useEffect(() => saveRoles(roles, activeProfileId), [roles, activeProfileId]);
   useEffect(
+    () => saveRolePreferences(rolePreferences, activeProfileId),
+    [rolePreferences, activeProfileId],
+  );
+  useEffect(
     () => saveFairnessRotationEnabled(fairnessRotationEnabled, activeProfileId),
     [fairnessRotationEnabled, activeProfileId],
   );
@@ -215,6 +247,7 @@ export function useSeatingBoard() {
     setHistoryState(snap.history);
     setRolesState(snap.roles);
     setRoleHistoryState(snap.roleHistory);
+    setRolePreferencesState(snap.rolePreferences);
     setFairnessRotationEnabledState(snap.fairnessRotation);
     setCandidates([]);
     setUndoStacks(emptyUndoStacks());
@@ -222,6 +255,7 @@ export function useSeatingBoard() {
     setConflicts([]);
     setEngineUsed(null);
     setSolveNotice(undefined);
+    setLastPerturbationNotice(null);
     setCodeExecutionLog(undefined);
     setRoleAssignments({});
     setPinnedRoles({});
@@ -306,7 +340,7 @@ export function useSeatingBoard() {
   const setLayoutMode = useCallback(
     (mode: LayoutMode, groupSize?: 4 | 6) => {
       setLayoutState((prev) =>
-        createPresetLayout(mode, studentCount, {
+        createPresetLayout(mode, activeStudentIds.length, {
           groupSize: groupSize ?? prev.groupSize ?? 4,
           className: prev.className,
         }),
@@ -316,8 +350,30 @@ export function useSeatingBoard() {
       setRedoStacks(emptyUndoStacks());
       setConflicts([]);
       setLockedSeatsState({});
+      setLastPerturbationNotice(null);
     },
-    [studentCount],
+    [activeStudentIds.length],
+  );
+
+  const applySchoolLevelPreset = useCallback(
+    (preset: SchoolLevelPreset) => {
+      const nextLayout = createSchoolLevelLayout(preset, activeStudentIds.length, layout.className);
+      setLayoutState(nextLayout);
+      setCandidates([]);
+      setUndoStacks(emptyUndoStacks());
+      setRedoStacks(emptyUndoStacks());
+      setConflicts([]);
+      setLockedSeatsState({});
+      setLastPerturbationNotice(null);
+      const label =
+        preset === 'ELEMENTARY_LOWER'
+          ? '초등 저학년 (2인짝)'
+          : preset === 'ELEMENTARY_UPPER'
+            ? '초등 고학년 (4인 협동모둠)'
+            : '중·고등 시험 대형 (1인 책상)';
+      showToast(`${label} 프리셋을 적용했습니다.`);
+    },
+    [activeStudentIds.length, layout.className, showToast],
   );
 
   const updateStudentCount = useCallback((count: number) => {
@@ -414,14 +470,42 @@ export function useSeatingBoard() {
   }, [layout, activeAssignments, roster]);
 
   const seatingFairnessReport: SeatingFairnessReport = useMemo(
-    () => computeSeatingFairnessReport(history, studentIds),
-    [history, studentIds],
+    () => computeSeatingFairnessReport(history, activeStudentIds),
+    [history, activeStudentIds],
   );
 
   const roleFairnessReport: RoleFairnessReport = useMemo(
-    () => computeRoleFairnessReport(roleHistory, roles, studentIds),
-    [roleHistory, roles, studentIds],
+    () => computeRoleFairnessReport(roleHistory, roles, activeStudentIds),
+    [roleHistory, roles, activeStudentIds],
   );
+
+  const candidateComparisonMetrics: CandidateComparisonMetric[] = useMemo(
+    () =>
+      computeCandidateComparisonMetrics({
+        layout,
+        candidates,
+        previousHistory: history,
+        roster,
+        anonTags,
+      }),
+    [anonTags, candidates, history, layout, roster],
+  );
+
+  const roleLabelsByStudent: Record<number, string> = useMemo(() => {
+    const roleNameById = new Map(roles.map((r) => [r.id, r.name]));
+    const sourceAssignments =
+      Object.keys(roleAssignments).length > 0
+        ? roleAssignments
+        : roleHistory[0]?.assignments ?? {};
+    const fallbackNames = roleHistory[0]?.roleNames ?? {};
+    const map: Record<number, string> = {};
+    for (const [idStr, roleId] of Object.entries(sourceAssignments)) {
+      const id = Number(idStr);
+      const name = roleNameById.get(roleId) ?? fallbackNames[roleId];
+      if (name) map[id] = name;
+    }
+    return map;
+  }, [roleAssignments, roleHistory, roles]);
 
   const toggleSeatLock = useCallback(
     (seatId: string) => {
@@ -548,6 +632,16 @@ export function useSeatingBoard() {
     setConflicts([]);
   }, []);
 
+  const updateConstraint = useCallback(
+    (id: string, patch: Partial<Omit<SeatingConstraint, 'id'>>) => {
+      setConstraintsState((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, ...patch } : c)),
+      );
+      setConflicts([]);
+    },
+    [],
+  );
+
   const removeConstraint = useCallback((id: string) => {
     setConstraintsState((prev) => prev.filter((c) => c.id !== id));
     setConflicts([]);
@@ -581,7 +675,7 @@ export function useSeatingBoard() {
       try {
         const res = await parseConstraintsPipeline({
           rawText: text,
-          studentIds,
+          studentIds: activeStudentIds,
           layout,
           roster,
           apiKey,
@@ -618,7 +712,7 @@ export function useSeatingBoard() {
       try {
         const result = await solveSeatingPipeline({
           layout,
-          studentIds,
+          studentIds: activeStudentIds,
           constraints: targetConstraints,
           previousHistory: history,
           roster,
@@ -629,6 +723,7 @@ export function useSeatingBoard() {
         setEngineUsed(result.engineUsed);
         setCodeExecutionLog(result.codeExecutionLog);
         setSolveNotice(result.notice);
+        setLastPerturbationNotice(null);
 
         if (result.feasible && result.candidates.length > 0) {
           setCandidates(result.candidates);
@@ -666,6 +761,77 @@ export function useSeatingBoard() {
   const runFairAssignment = useCallback(async () => {
     await executeSolveWithParams();
   }, [executeSolveWithParams]);
+
+  const refineCurrentSeating = useCallback(
+    async (instructionText: string) => {
+      if (!activeCandidate || !instructionText.trim()) return;
+      setIsRefining(true);
+      setConflicts([]);
+      try {
+        const res = await refineSeatingWithInstruction({
+          instructionText,
+          layout,
+          studentIds: activeStudentIds,
+          currentAssignments: activeCandidate.assignments,
+          existingConstraints: constraints,
+          previousHistory: history,
+          roster,
+          lockedSeats,
+          apiKey,
+        });
+
+        if (res.feasible && res.verification) {
+          const snapshot = { ...activeCandidate.assignments };
+          setUndoStacks((prev) => ({
+            ...prev,
+            [effectivePlanId]: [...prev[effectivePlanId], snapshot].slice(-MAX_UNDO_STEPS),
+          }));
+          setRedoStacks((prev) => ({ ...prev, [effectivePlanId]: [] }));
+          if (res.addedConstraints.length > 0) {
+            setConstraintsState((prev) => [...prev, ...res.addedConstraints]);
+          }
+          setCandidates((prev) =>
+            prev.map((cand) =>
+              cand.planId === effectivePlanId
+                ? {
+                    ...cand,
+                    assignments: res.assignments,
+                    hardViolations: res.verification!.hardViolations.length,
+                    softScore: res.verification!.softScore,
+                    verification: res.verification!,
+                  }
+                : cand,
+            ),
+          );
+          setLastPerturbationNotice(res.notice);
+          showToast(res.notice);
+        } else {
+          if (res.conflicts.length > 0) setConflicts(res.conflicts);
+          setLastPerturbationNotice(res.notice);
+          showToast(res.notice);
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '미세조정 중 오류가 발생했습니다.';
+        showToast(msg);
+        throw err;
+      } finally {
+        setIsRefining(false);
+      }
+    },
+    [
+      activeCandidate,
+      activeStudentIds,
+      apiKey,
+      constraints,
+      effectivePlanId,
+      history,
+      layout,
+      lockedSeats,
+      roster,
+      showToast,
+    ],
+  );
 
   const applyConflictResolution = useCallback(
     async (action: ConflictResolutionAction) => {
@@ -781,7 +947,7 @@ export function useSeatingBoard() {
   const roleVerification: RoleVerificationResult = useMemo(
     () =>
       verifyRoleAssignments({
-        studentIds,
+        studentIds: activeStudentIds,
         roles,
         assignments: roleAssignments,
         pinnedRoles,
@@ -789,27 +955,54 @@ export function useSeatingBoard() {
         history: roleHistory,
         noRepeatLookbackMonths: roleLookbackMonths,
       }),
-    [studentIds, roles, roleAssignments, pinnedRoles, excludedRoles, roleHistory, roleLookbackMonths],
+    [
+      activeStudentIds,
+      roles,
+      roleAssignments,
+      pinnedRoles,
+      excludedRoles,
+      roleHistory,
+      roleLookbackMonths,
+    ],
+  );
+
+  const rolePreferenceSatisfaction: RolePreferenceSatisfaction = useMemo(
+    () => computeRolePreferenceSatisfaction(activeStudentIds, roleAssignments, rolePreferences),
+    [activeStudentIds, roleAssignments, rolePreferences],
   );
 
   const runRoleFairAssignment = useCallback(() => {
     setRoleSolveError(null);
     const res = solveRoleAssignments({
-      studentIds,
+      studentIds: activeStudentIds,
       roles,
       pinnedRoles,
       excludedRoles,
       history: roleHistory,
       noRepeatLookbackMonths: roleLookbackMonths,
+      preferences: rolePreferences,
     });
     if (res.feasible) {
       setRoleAssignments(res.assignments);
-      showToast(`1인 1역할 전원(${studentIds.length}명) 공정 배정이 완료되었습니다.`);
+      const prefNote =
+        res.preferenceSatisfaction && res.preferenceSatisfaction.totalWithPrefs > 0
+          ? ` (1지망 ${res.preferenceSatisfaction.firstChoiceRate}% · 3지망 이내 ${res.preferenceSatisfaction.top3ChoiceRate}%)`
+          : '';
+      showToast(`1인 1역할 전원(${activeStudentIds.length}명) 공정 배정 완료${prefNote}.`);
     } else {
       setRoleSolveError(res.errorReason ?? '역할 배정에 실패했습니다.');
       showToast('역할 정원 또는 제약조건을 확인해 주세요.');
     }
-  }, [studentIds, roles, pinnedRoles, excludedRoles, roleHistory, roleLookbackMonths, showToast]);
+  }, [
+    activeStudentIds,
+    roles,
+    pinnedRoles,
+    excludedRoles,
+    roleHistory,
+    roleLookbackMonths,
+    rolePreferences,
+    showToast,
+  ]);
 
   const swapStudentRoles = useCallback((anonIdA: number, anonIdB: number) => {
     if (anonIdA === anonIdB) return;
@@ -822,10 +1015,10 @@ export function useSeatingBoard() {
   }, []);
 
   const scaleRolesToStudents = useCallback(() => {
-    setRolesState((prev) => scaleRoleCapacitiesToCount(prev, studentCount));
+    setRolesState((prev) => scaleRoleCapacitiesToCount(prev, activeStudentIds.length));
     setRoleSolveError(null);
-    showToast(`전체 역할 정원을 학급 인원(${studentCount}명)에 맞게 자동 조정했습니다.`);
-  }, [studentCount, showToast]);
+    showToast(`전체 역할 정원을 활성 인원(${activeStudentIds.length}명)에 맞게 자동 조정했습니다.`);
+  }, [activeStudentIds.length, showToast]);
 
   const addRole = useCallback((role: Omit<ClassroomRole, 'id'>) => {
     const newRole: ClassroomRole = {
@@ -924,7 +1117,7 @@ export function useSeatingBoard() {
 
   // --- Backup / Restore Actions ---
   const exportWorkspaceBackup = useCallback(
-    (includeRoster: boolean) => {
+    async (includeRoster: boolean, encryptionPassword?: string) => {
       const payload = buildBackupPayload({
         includeRoster,
         studentCount,
@@ -935,7 +1128,13 @@ export function useSeatingBoard() {
         seatingHistory: history,
         roles,
         roleHistory,
+        rolePreferences,
       });
+      if (encryptionPassword && encryptionPassword.trim().length > 0) {
+        await downloadEncryptedBackup(payload, encryptionPassword);
+        showToast('AES-256 비밀번호 암호화 백업 파일(.seatcraft.enc)을 내려받았습니다.');
+        return;
+      }
       downloadBackupJson(payload);
       showToast(
         includeRoster
@@ -943,7 +1142,18 @@ export function useSeatingBoard() {
           : '학급 설정 백업 파일(실명 제외 익명 백업)을 내려받았습니다.',
       );
     },
-    [constraints, history, layout, lockedSeats, roleHistory, roles, roster, showToast, studentCount],
+    [
+      constraints,
+      history,
+      layout,
+      lockedSeats,
+      roleHistory,
+      rolePreferences,
+      roles,
+      roster,
+      showToast,
+      studentCount,
+    ],
   );
 
   const restoreWorkspaceBackup = useCallback(
@@ -962,6 +1172,9 @@ export function useSeatingBoard() {
       }
       setRoleHistoryState(payload.roleHistory ?? []);
       saveRoleHistory(payload.roleHistory ?? [], activeProfileId);
+      if (payload.rolePreferences) {
+        setRolePreferencesState(payload.rolePreferences);
+      }
       if (payload.layout.className.trim()) {
         const nextIndex = renameProfile(activeProfileId, payload.layout.className.trim());
         setProfiles(nextIndex.profiles);
@@ -971,6 +1184,7 @@ export function useSeatingBoard() {
       setRedoStacks(emptyUndoStacks());
       setConflicts([]);
       setRoleAssignments({});
+      setLastPerturbationNotice(null);
       showToast(`"${payload.layout.className}" 백업 데이터를 현재 프로필에 복원했습니다.`);
     },
     [activeProfileId, showToast],
@@ -1029,16 +1243,20 @@ export function useSeatingBoard() {
     // Core seating
     studentCount,
     studentIds,
+    activeStudentIds,
+    absentCount,
     activeSeatCount,
     layout,
     roster,
     setRoster: setRosterState,
+    anonTags,
     constraints,
     lockedSeats,
     history,
     apiKey,
     setApiKey,
     candidates,
+    candidateComparisonMetrics,
     activePlanId,
     setActivePlanId,
     activeCandidate,
@@ -1047,14 +1265,17 @@ export function useSeatingBoard() {
     groupBalanceStats,
     seatingFairnessReport,
     roleFairnessReport,
+    roleLabelsByStudent,
     fairnessRotationEnabled,
     setFairnessRotationEnabled: setFairnessRotationEnabledState,
     conflicts,
     engineUsed,
     codeExecutionLog,
     solveNotice,
+    lastPerturbationNotice,
     isSolving,
     isParsing,
+    isRefining,
     perspective,
     setPerspective,
     displayMode,
@@ -1066,6 +1287,7 @@ export function useSeatingBoard() {
     toastMessage,
     setToastMessage,
     setLayoutMode,
+    applySchoolLevelPreset,
     updateStudentCount,
     updateGridDimensions,
     updateClassName,
@@ -1080,12 +1302,14 @@ export function useSeatingBoard() {
     undoSeatSwap,
     redoSeatSwap,
     addConstraint,
+    updateConstraint,
     removeConstraint,
     toggleConstraintPriority,
     toggleConstraintEnabled,
     clearAllConstraints,
     parseNaturalLanguageRules,
     runFairAssignment,
+    refineCurrentSeating,
     applyConflictResolution,
     confirmCurrentAssignmentToHistory,
     removeHistoryItem,
@@ -1093,6 +1317,9 @@ export function useSeatingBoard() {
     // 1-student-1-role
     roles,
     roleHistory,
+    rolePreferences,
+    setRolePreferences: setRolePreferencesState,
+    rolePreferenceSatisfaction,
     roleAssignments,
     pinnedRoles,
     excludedRoles,

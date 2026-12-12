@@ -4,11 +4,17 @@ import {
   Check,
   Download,
   FileJson,
+  KeyRound,
+  Lock,
   ShieldCheck,
   Upload,
 } from 'lucide-react';
 import type { SeatCraftBackupPayload } from '../types/seating';
 import { parseBackupJson } from '../services/storage/seatStorage';
+import {
+  decryptBackupPayload,
+  isEncryptedBackupText,
+} from '../services/storage/encryptedBackup';
 import { NativeDialog } from './NativeDialog';
 
 interface BackupRestoreModalProps {
@@ -20,7 +26,7 @@ interface BackupRestoreModalProps {
   constraintCount: number;
   seatingHistoryCount: number;
   roleHistoryCount: number;
-  onExportBackup: (includeRoster: boolean) => void;
+  onExportBackup: (includeRoster: boolean, encryptionPassword?: string) => Promise<void> | void;
   onRestoreBackup: (payload: SeatCraftBackupPayload) => void;
 }
 
@@ -37,24 +43,63 @@ export function BackupRestoreModal({
   onRestoreBackup,
 }: BackupRestoreModalProps) {
   const [includeRoster, setIncludeRoster] = useState(true);
+  const [useEncryption, setUseEncryption] = useState(false);
+  const [exportPassword, setExportPassword] = useState('');
+  const [exportError, setExportError] = useState<string | null>(null);
+
   const [parsedPreview, setParsedPreview] = useState<SeatCraftBackupPayload | null>(null);
+  const [pendingEncryptedRaw, setPendingEncryptedRaw] = useState<string | null>(null);
+  const [decryptPassword, setDecryptPassword] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportClick = async () => {
+    setExportError(null);
+    if (useEncryption && exportPassword.trim().length < 4) {
+      setExportError('암호화 비밀번호는 최소 4자 이상 입력해 주세요.');
+      return;
+    }
+    try {
+      await onExportBackup(includeRoster, useEncryption ? exportPassword.trim() : undefined);
+      if (useEncryption) setExportPassword('');
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : '백업 생성 중 오류가 발생했습니다.');
+    }
+  };
 
   const handleFileChange = async (file: File | undefined) => {
     setImportError(null);
     setParsedPreview(null);
+    setPendingEncryptedRaw(null);
+    setDecryptPassword('');
     if (!file) return;
     try {
       const text = await file.text();
+      if (isEncryptedBackupText(text)) {
+        setPendingEncryptedRaw(text);
+        return;
+      }
       const parsed = parseBackupJson(text);
       setParsedPreview(parsed);
     } catch (err) {
       setImportError(
         err instanceof Error
           ? `백업 파일 형식이 올바르지 않습니다: ${err.message}`
-          : '올바른 SeatCraft JSON 백업 파일이 아닙니다.',
+          : '올바른 SeatCraft 백업 파일이 아닙니다.',
       );
+    }
+  };
+
+  const handleDecryptSubmit = async () => {
+    if (!pendingEncryptedRaw) return;
+    setImportError(null);
+    try {
+      const payload = await decryptBackupPayload(pendingEncryptedRaw, decryptPassword);
+      setParsedPreview(payload);
+      setPendingEncryptedRaw(null);
+      setDecryptPassword('');
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : '복호화에 실패했습니다.');
     }
   };
 
@@ -69,16 +114,16 @@ export function BackupRestoreModal({
     <NativeDialog
       open={open}
       onClose={onClose}
-      title="학급 데이터 JSON 백업 및 복원"
+      title="학급 데이터 백업 및 복원 (JSON / 암호화)"
       subtitle="교무실 PC ↔ 교실 PC 간 학급 설정·배치 이력·1인 1역할 이력을 안전하게 옮길 수 있습니다."
     >
       <div className="space-y-5">
         <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950">
           <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" />
           <div>
-            <p className="font-bold">100% 로컬 파일 백업 (API 키 자동 제외)</p>
+            <p className="font-bold">100% 브라우저 로컬 백업 · AES-256-GCM 암호화 지원</p>
             <p className="mt-0.5 text-emerald-800 leading-relaxed">
-              모든 백업 파일은 이 기기에서 직접 생성되며 외부 서버로 전송되지 않습니다.
+              모든 백업과 암호화/복호화는 이 기기 브라우저 내에서만 처리됩니다.
               보안을 위해 Gemini API 키는 백업 파일에 포함되지 않습니다.
             </p>
           </div>
@@ -116,16 +161,57 @@ export function BackupRestoreModal({
               onChange={(e) => setIncludeRoster(e.target.checked)}
               className="h-4 w-4 rounded accent-[#1F4A3C]"
             />
-            <span>로컬 실명 명단(이름·성별·역할 태그) 포함하여 내보내기</span>
+            <span>로컬 실명 명단(이름·성별·역할·희망구역 태그) 포함하여 내보내기</span>
           </label>
+
+          <label className="flex items-center gap-2 text-xs font-semibold text-[#16352B] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={useEncryption}
+              onChange={(e) => {
+                setUseEncryption(e.target.checked);
+                setExportError(null);
+              }}
+              className="h-4 w-4 rounded accent-[#1F4A3C]"
+            />
+            <Lock className="h-3.5 w-3.5 text-[#1F4A3C]" />
+            <span>비밀번호 암호화 백업 (.seatcraft.enc · AES-256-GCM)</span>
+          </label>
+
+          {useEncryption && (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 space-y-1.5">
+              <label
+                htmlFor="export-enc-password"
+                className="block text-[11px] font-bold text-emerald-950"
+              >
+                백업 암호화 비밀번호 (4자 이상)
+              </label>
+              <input
+                id="export-enc-password"
+                type="password"
+                value={exportPassword}
+                onChange={(e) => setExportPassword(e.target.value)}
+                placeholder="메일·USB 이동 시 타인이 열 수 없도록 비밀번호 입력"
+                className="w-full rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs text-[#18221E]"
+              />
+            </div>
+          )}
+
+          {exportError && (
+            <p className="text-xs font-semibold text-red-700">{exportError}</p>
+          )}
 
           <button
             type="button"
-            onClick={() => onExportBackup(includeRoster)}
+            onClick={() => void handleExportClick()}
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#1F4A3C] px-4 py-2.5 text-xs font-bold text-white transition hover:bg-[#15352B]"
           >
-            <FileJson className="h-4 w-4" />
-            <span>JSON 백업 파일 내려받기</span>
+            {useEncryption ? <Lock className="h-4 w-4" /> : <FileJson className="h-4 w-4" />}
+            <span>
+              {useEncryption
+                ? '암호화 백업(.seatcraft.enc) 내려받기'
+                : 'JSON 백업 파일 내려받기'}
+            </span>
           </button>
         </div>
 
@@ -139,8 +225,8 @@ export function BackupRestoreModal({
           <input
             ref={fileInputRef}
             type="file"
-            accept="application/json,.json"
-            onChange={(e) => handleFileChange(e.target.files?.[0])}
+            accept="application/json,.json,.enc,.seatcraft.enc"
+            onChange={(e) => void handleFileChange(e.target.files?.[0])}
             className="hidden"
           />
 
@@ -150,11 +236,42 @@ export function BackupRestoreModal({
             className="flex w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#C7C1B4] bg-[#FAF9F5] px-4 py-5 text-xs text-[#4E5E57] transition hover:border-[#1F4A3C] hover:bg-[#F1EFE7]"
           >
             <Upload className="h-5 w-5 text-[#1F4A3C] mb-1.5" />
-            <span className="font-bold text-[#18221E]">SeatCraft JSON 백업 파일 선택</span>
+            <span className="font-bold text-[#18221E]">
+              SeatCraft 백업 파일 선택 (.json / .seatcraft.enc)
+            </span>
             <span className="mt-0.5 text-[11px] text-[#72827B]">
-              파일을 선택하면 복원 전 내용을 미리 확인할 수 있습니다.
+              암호화 파일은 선택 후 비밀번호 입력으로 안전하게 복호화됩니다.
             </span>
           </button>
+
+          {pendingEncryptedRaw && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-center gap-1.5 font-bold text-amber-950">
+                <KeyRound className="h-4 w-4 text-amber-700" />
+                <span>암호화된 백업 파일(.seatcraft.enc) 감지 — 복호화 비밀번호 입력</span>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={decryptPassword}
+                  onChange={(e) => setDecryptPassword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleDecryptSubmit();
+                  }}
+                  placeholder="백업 시 설정한 비밀번호"
+                  aria-label="복호화 비밀번호"
+                  className="flex-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleDecryptSubmit()}
+                  className="rounded-lg bg-[#1F4A3C] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#15352B]"
+                >
+                  복호화 확인
+                </button>
+              </div>
+            </div>
+          )}
 
           {importError && (
             <p className="flex items-start gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">

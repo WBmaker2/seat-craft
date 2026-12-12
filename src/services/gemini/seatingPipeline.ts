@@ -3,6 +3,7 @@ import type {
   ClassroomLayout,
   LocalRosterMap,
   LockedSeatMap,
+  PerturbationSolveResult,
   PipelineSolveOutput,
   PreviousAssignmentRecord,
   SeatingCandidate,
@@ -22,7 +23,7 @@ import {
 } from '../privacy/localNameMapper';
 import { diagnoseConflicts, verifySeating } from '../solver/constraintVerifier';
 import { buildFrontPriorityMap } from '../solver/fairnessAnalytics';
-import { solveSeatingLocally } from '../solver/localFallbackSolver';
+import { solveMinimalPerturbation, solveSeatingLocally } from '../solver/localFallbackSolver';
 import {
   createGeminiClient,
   extractCodeExecutionLog,
@@ -81,6 +82,7 @@ export async function parseConstraintsPipeline(params: {
 1. 절대 학생 실명을 만들어내지 말고 오직 익명 번호(정수)만 사용해.
 2. 지원 제약 유형:
    - PIN_ROWS: 특정 번호를 지정 행(params.rows, 1행=칠판 가장 앞줄)에 배치
+   - PIN_ZONE: 특정 번호를 교실 구역(params.zone: "WINDOW"=창가 1열 | "AISLE"=복도 끝열 | "CENTER"=중앙열 | "EXCLUDE_WINDOW"=창가 제외 | "FRONT_CENTER"=앞줄 중앙)에 배치
    - SEPARATE_PAIR: 두 번호 이상을 상하좌우·대각선 인접 및 같은 모둠 금지 (params.minDistance=1, includeDiagonal=true, sameGroupForbidden=true)
    - PAIR_TOGETHER: 두 번호를 짝꿍 또는 같은 모둠으로 배치
    - NO_REPEAT_PARTNER: 이전 배치 히스토리와 짝꿍/같은 모둠 중복 금지 (params.lookbackMonths=1)
@@ -262,6 +264,7 @@ export async function solveSeatingPipeline(params: {
 제약 규칙 정의:
 - lockedSeats: { seatId: anonId }로 지정된 학생은 반드시 해당 seatId에 정확히 고정 배치되어야 함.
 - PIN_ROWS: targets의 각 학생은 seat.row in params.rows 이어야 함.
+- PIN_ZONE: targets의 각 학생은 지정 구역(WINDOW: col==1, AISLE: col==cols, CENTER: 중앙열, EXCLUDE_WINDOW: col!=1, FRONT_CENTER: row<=2 및 중앙열)에 배치되어야 함.
 - SEPARATE_PAIR: targets 내 임의 두 학생의 좌석 (r1,c1), (r2,c2)에 대해 includeDiagonal!=false이면 max(|r1-r2|,|c1-c2|) > minDistance(기본1) 이어야 하며, 같은 pairId 및 (layoutMode=="GROUPS"일 때) 같은 groupId 금지.
 - PAIR_TOGETHER: targets[0], targets[1]은 layoutMode=="GROUPS"이면 같은 groupId, 아니면 같은 pairId(또는 같은 행 인접 열)여야 함.
 - NO_REPEAT_PARTNER: previousAssignments의 pairs(및 GROUPS 모드일 때 groups 내 쌍)와 동일한 짝/모둠 금지.
@@ -463,4 +466,70 @@ ${JSON.stringify(anonymousInputPayload)}`;
       notice: `Gemini API 호출 오류(${errMsg})로 로컬 백트래킹 솔버가 자동 폴백 실행되었습니다.`,
     };
   }
+}
+
+/**
+ * Conversational Refinement Pipeline (Minimal Perturbation CSP):
+ * Anonymizes follow-up teacher instruction (Zero-PII), parses additional rules,
+ * and re-optimizes the current assignment while moving the fewest possible students.
+ */
+export async function refineSeatingWithInstruction(params: {
+  instructionText: string;
+  layout: ClassroomLayout;
+  studentIds: number[];
+  currentAssignments: Record<string, number>;
+  existingConstraints: SeatingConstraint[];
+  previousHistory: PreviousAssignmentRecord[];
+  roster: LocalRosterMap;
+  lockedSeats?: LockedSeatMap;
+  apiKey?: string;
+}): Promise<PerturbationSolveResult> {
+  const {
+    instructionText,
+    layout,
+    studentIds,
+    currentAssignments,
+    existingConstraints,
+    previousHistory,
+    roster,
+    lockedSeats = {},
+    apiKey,
+  } = params;
+
+  const parsed = await parseConstraintsPipeline({
+    rawText: instructionText,
+    studentIds,
+    layout,
+    roster,
+    apiKey,
+  });
+
+  if (parsed.constraints.length === 0) {
+    return {
+      feasible: false,
+      assignments: currentAssignments,
+      verification: null,
+      unchangedCount: studentIds.length,
+      movedCount: 0,
+      movedStudentIds: [],
+      conflicts: [],
+      addedConstraints: [],
+      notice:
+        '추가 요청에서 구체적인 자리 조건을 인식하지 못했습니다. 예: "5번 1행 고정", "3번과 14번 분리", "8번 창가 배치"',
+    };
+  }
+
+  const mergedConstraints = [...existingConstraints, ...parsed.constraints];
+  const anonTags = extractAnonBalanceTags(roster);
+
+  return solveMinimalPerturbation({
+    layout,
+    studentIds,
+    currentAssignments,
+    constraints: mergedConstraints,
+    addedConstraints: parsed.constraints,
+    previousHistory,
+    anonTags,
+    lockedSeats,
+  });
 }

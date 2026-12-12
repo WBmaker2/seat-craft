@@ -162,4 +162,109 @@ test.describe('SeatCraft End-to-End Suite', () => {
     await ruleTextarea.fill('김철수랑 이영희 떨어뜨려줘');
     await expect(page.getByText(/등록되지 않은 실명 의심 표현/)).toBeVisible();
   });
+
+  test('8. 구역 제약(PIN_ZONE) + 제약 인라인 수정 + 스마트 교환 안전 좌석 하이라이트 & 터치 잠금바', async ({
+    page,
+  }) => {
+    await page.getByRole('button', { name: '28명 복합 데모' }).click();
+
+    // Add PIN_ZONE via quick form
+    await page.getByRole('button', { name: '구역 고정' }).click();
+    await page.getByLabel('구역 고정 학생 번호').fill('8');
+    await page.getByLabel('교실 구역 선택').selectOption('WINDOW');
+    await page.getByRole('button', { name: '추가', exact: true }).click();
+    await expect(page.getByText('8번 창가쪽 (1열) 배치')).toBeVisible();
+
+    // Inline edit the newly added PIN_ZONE constraint to AISLE
+    await page.getByRole('button', { name: /8번 창가쪽 .* 수정/ }).click();
+    await page.getByLabel('허용 구역 수정').selectOption('AISLE');
+    await page.getByRole('button', { name: '제약 수정 저장' }).click();
+    await expect(page.getByText('8번 복도쪽 (끝열) 배치')).toBeVisible();
+
+    await page.getByRole('button', { name: /공정 배정 실행/ }).click();
+    await expect(page.getByRole('tab', { name: /후보안 A/ })).toBeVisible();
+
+    // Click seat R1C1 -> Smart Swap safe highlights + touch action bar appear
+    await page.locator('[aria-label^="1행 1열 "]').click();
+    await expect(page.getByText(/R1C1 선택됨 · 안전 교환 \d+석/)).toBeVisible();
+    await expect(page.getByRole('button', { name: '이 좌석 잠금' })).toBeVisible();
+    const safeCount = await page.locator('[data-safe-swap="true"]').count();
+    expect(safeCount).toBeGreaterThan(0);
+  });
+
+  test('9. 후보안 비교표 + 대화형 최소 이동 재조정(Minimal Perturbation)', async ({ page }) => {
+    await page.getByRole('button', { name: '28명 복합 데모' }).click();
+    await page.getByRole('button', { name: /공정 배정 실행/ }).click();
+    await expect(page.getByRole('tab', { name: /후보안 A/ })).toBeVisible();
+
+    // Open side-by-side comparison table
+    await page.getByRole('button', { name: '비교표' }).click();
+    await expect(page.getByText('후보안 A / B / C 한눈에 비교')).toBeVisible();
+
+    // Conversational minimal perturbation refinement
+    await page.getByLabel('대화형 최소 이동 미세조정 요청').fill('8번 창가 배치');
+    await page.getByRole('button', { name: '최소 이동 재조정' }).click();
+    await expect(
+      page.getByText(/기존 좌석 \d+\/28석 유지|현재 배치 그대로 모든 조건을 충족/).first(),
+    ).toBeVisible();
+  });
+
+  test('10. 교실 데일리 보드(랜덤 발표자 추첨 · 모둠 순서·타이머) 및 출력 테마 전환', async ({
+    page,
+  }) => {
+    await page.getByRole('button', { name: '28명 복합 데모' }).click();
+    await page.getByRole('button', { name: /공정 배정 실행/ }).click();
+    await expect(page.getByRole('tab', { name: /후보안 A/ })).toBeVisible();
+
+    // Switch output theme to MONO
+    await page.getByRole('button', { name: '흑백절약' }).click();
+
+    // Open Daily Board -> Picker tab -> Random presenter
+    await page.getByRole('button', { name: '교실 발표 모드' }).click();
+    const modal = page.getByTestId('seat-reveal-modal');
+    await modal.getByRole('tab', { name: '발표자 추첨' }).click();
+    await modal.getByRole('button', { name: '랜덤 발표자 추첨' }).click();
+    await expect(modal.getByTestId('picked-presenter-banner')).toBeVisible();
+    await expect(modal.getByText('발표 완료 1 / 28명')).toBeVisible();
+
+    // Group order & timer tab
+    await modal.getByRole('tab', { name: '모둠 순서·타이머' }).click();
+    await expect(modal.getByTestId('classroom-timer-display')).toHaveText('05:00');
+    await modal.getByRole('button', { name: '3분' }).click();
+    await expect(modal.getByTestId('classroom-timer-display')).toHaveText('03:00');
+    await modal.getByRole('button', { name: '순서 무작위 추첨' }).click();
+    await expect(modal.getByText('1분단')).toBeVisible();
+  });
+
+  test('11. 1인 1역할 1·2·3지망 만족도 배정 + 결번 처리 + 암호화 백업(.seatcraft.enc) 다운로드', async ({
+    page,
+  }) => {
+    await page.getByRole('button', { name: '28명 복합 데모' }).click();
+
+    // Mark #28 as absent in LocalRosterModal
+    await page.getByRole('button', { name: /로컬 명단/ }).click();
+    await page.getByRole('button', { name: '28번 결번 토글' }).click();
+    await page.getByRole('button', { name: '브라우저 로컬 저장' }).click();
+    await expect(page.getByRole('button', { name: /로컬 명단 27\/27 · 결번1/ })).toBeVisible();
+
+    // 1-student-1-role with 1st/2nd/3rd choice preferences
+    await page.getByRole('tab', { name: '1인 1역할 배정' }).click();
+    await page.getByRole('button', { name: /정원 자동 맞춤/ }).click();
+    await page.getByRole('button', { name: '지망 일괄 입력' }).click();
+    await page
+      .getByLabel('역할 1·2·3지망 일괄 입력')
+      .fill('1 칠판, 급식, 에너지\n2 태블릿, 체육, 도서\n3 학습지, 환기, 식물');
+    await page.getByRole('button', { name: '지망 반영' }).click();
+    await page.getByRole('button', { name: /1인 1역할 공정 배정 실행/ }).click();
+    await expect(page.getByText(/학생 희망 지망 만족도 리포트/)).toBeVisible();
+
+    // Encrypted .seatcraft.enc backup download
+    await page.getByRole('button', { name: '백업·복원' }).click();
+    await page.getByLabel(/비밀번호 암호화 백업/).check();
+    await page.getByLabel(/백업 암호화 비밀번호/).fill('pass1234');
+    const encPromise = page.waitForEvent('download');
+    await page.getByRole('button', { name: /암호화 백업\(\.seatcraft\.enc\) 내려받기/ }).click();
+    const encDl = await encPromise;
+    expect(encDl.suggestedFilename()).toMatch(/\.seatcraft\.enc$/);
+  });
 });

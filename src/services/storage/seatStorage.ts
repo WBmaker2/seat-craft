@@ -8,6 +8,7 @@ import type {
   LockedSeatMap,
   PreviousAssignmentRecord,
   RoleHistoryRecord,
+  RolePreferenceMap,
   SeatCraftBackupPayload,
   SeatingConstraint,
 } from '../../types/seating';
@@ -37,6 +38,7 @@ type ProfileSlot =
   | 'lockedSeats'
   | 'roles'
   | 'roleHistory'
+  | 'rolePreferences'
   | 'fairnessRotation';
 
 const DEFAULT_PROFILE_ID = 'default';
@@ -203,6 +205,7 @@ export function duplicateProfile(
       'lockedSeats',
       'roles',
       'roleHistory',
+      'rolePreferences',
       'fairnessRotation',
     ];
     for (const slot of slots) {
@@ -423,6 +426,17 @@ export function saveFairnessRotationEnabled(enabled: boolean, profileId?: string
   safeWriteJson(profileKey(resolveProfileId(profileId), 'fairnessRotation'), enabled);
 }
 
+export function loadRolePreferences(profileId?: string): RolePreferenceMap {
+  return safeReadJson<RolePreferenceMap>(
+    profileKey(resolveProfileId(profileId), 'rolePreferences'),
+    {},
+  );
+}
+
+export function saveRolePreferences(prefs: RolePreferenceMap, profileId?: string): void {
+  safeWriteJson(profileKey(resolveProfileId(profileId), 'rolePreferences'), prefs);
+}
+
 export function loadApiKey(): string {
   const storage = getStorage();
   if (!storage) return '';
@@ -456,7 +470,7 @@ const BackupPayloadSchema = z.object({
   includesRoster: z.boolean(),
   studentCount: z.number().int().min(4).max(40),
   layout: z.object({
-    mode: z.enum(['PAIR_COLUMNS', 'GROUPS', 'U_SHAPE', 'CUSTOM']),
+    mode: z.enum(['PAIR_COLUMNS', 'GROUPS', 'U_SHAPE', 'EXAM', 'CUSTOM']),
     rows: z.number().int().min(2).max(12),
     cols: z.number().int().min(2).max(12),
     seats: z.array(
@@ -479,6 +493,7 @@ const BackupPayloadSchema = z.object({
   seatingHistory: z.array(z.any()).default([]),
   roles: z.array(z.any()).default([]),
   roleHistory: z.array(z.any()).default([]),
+  rolePreferences: z.record(z.string(), z.array(z.string())).optional(),
 });
 
 export function buildBackupPayload(params: {
@@ -491,6 +506,7 @@ export function buildBackupPayload(params: {
   seatingHistory: PreviousAssignmentRecord[];
   roles: ClassroomRole[];
   roleHistory: RoleHistoryRecord[];
+  rolePreferences?: RolePreferenceMap;
 }): SeatCraftBackupPayload {
   return {
     version: 2,
@@ -504,6 +520,7 @@ export function buildBackupPayload(params: {
     seatingHistory: params.seatingHistory,
     roles: params.roles,
     roleHistory: params.roleHistory,
+    ...(params.rolePreferences ? { rolePreferences: params.rolePreferences } : {}),
   };
 }
 
@@ -522,6 +539,17 @@ export function parseBackupJson(rawJson: string): SeatCraftBackupPayload {
     }
   }
 
+  let normalizedRolePrefs: RolePreferenceMap | undefined;
+  if (validated.rolePreferences) {
+    normalizedRolePrefs = {};
+    for (const [k, v] of Object.entries(validated.rolePreferences)) {
+      const id = Number(k);
+      if (!Number.isNaN(id) && Array.isArray(v)) {
+        normalizedRolePrefs[id] = v;
+      }
+    }
+  }
+
   return {
     ...validated,
     constraints: validated.constraints as SeatingConstraint[],
@@ -529,6 +557,7 @@ export function parseBackupJson(rawJson: string): SeatCraftBackupPayload {
     seatingHistory: validated.seatingHistory as PreviousAssignmentRecord[],
     roles: validated.roles as ClassroomRole[],
     roleHistory: validated.roleHistory as RoleHistoryRecord[],
+    rolePreferences: normalizedRolePrefs,
   };
 }
 

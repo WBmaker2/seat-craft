@@ -1,4 +1,9 @@
-import type { ClassroomLayout, LayoutMode, SeatCell } from '../../types/seating';
+import type {
+  ClassroomLayout,
+  LayoutMode,
+  SchoolLevelPreset,
+  SeatCell,
+} from '../../types/seating';
 
 export function makeSeatId(row: number, col: number): string {
   return `R${row}C${col}`;
@@ -209,6 +214,41 @@ export function createPresetLayout(
     };
   }
 
+  if (mode === 'EXAM') {
+    // 1-student solo desk exam layout (aisle between every single column, no pairId)
+    const cols = count <= 18 ? 4 : count <= 25 ? 5 : 6;
+    const rows = Math.max(4, Math.ceil(count / cols));
+    const seats: SeatCell[] = [];
+    for (let r = 1; r <= rows; r++) {
+      for (let c = 1; c <= cols; c++) {
+        seats.push({
+          seatId: makeSeatId(r, c),
+          row: r,
+          col: c,
+          groupId: `C${c}`,
+          disabled: false,
+        });
+      }
+    }
+    let excess = rows * cols - count;
+    for (let i = seats.length - 1; i >= 0 && excess > 0; i--) {
+      seats[i].disabled = true;
+      excess--;
+    }
+    const aisleAfterCols: number[] = [];
+    for (let c = 1; c < cols; c++) {
+      aisleAfterCols.push(c);
+    }
+    return {
+      mode: 'EXAM',
+      rows,
+      cols,
+      seats,
+      aisleAfterCols,
+      className,
+    };
+  }
+
   // CUSTOM: simple grid
   const cols = 6;
   const rows = Math.max(4, Math.ceil(count / cols));
@@ -277,6 +317,11 @@ export function resizeLayoutGrid(
   let aisleAfterCols: number[];
   if (layout.mode === 'CUSTOM') {
     aisleAfterCols = layout.aisleAfterCols.filter((c) => c >= 1 && c < cols);
+  } else if (layout.mode === 'EXAM') {
+    aisleAfterCols = [];
+    for (let c = 1; c < cols; c++) {
+      aisleAfterCols.push(c);
+    }
   } else {
     aisleAfterCols = [];
     for (let c = 2; c < cols; c += 2) {
@@ -329,6 +374,20 @@ export function paintSeatGroup(
         : s,
     ),
   };
+}
+
+export function createSchoolLevelLayout(
+  preset: SchoolLevelPreset,
+  studentCount: number,
+  className: string,
+): ClassroomLayout {
+  if (preset === 'ELEMENTARY_LOWER') {
+    return createPresetLayout('PAIR_COLUMNS', studentCount, { className });
+  }
+  if (preset === 'ELEMENTARY_UPPER') {
+    return createPresetLayout('GROUPS', studentCount, { groupSize: 4, className });
+  }
+  return createPresetLayout('EXAM', studentCount, { className });
 }
 
 /**

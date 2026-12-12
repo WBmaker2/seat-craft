@@ -39,10 +39,12 @@ export default function App() {
   const [revealOpen, setRevealOpen] = useState(false);
 
   const canSolve =
-    !board.isSolving && board.activeSeatCount >= board.studentCount && board.studentCount >= 4;
+    !board.isSolving &&
+    board.activeSeatCount >= board.activeStudentIds.length &&
+    board.activeStudentIds.length >= 4;
 
   const registeredRosterCount = Object.values(board.roster).filter(
-    (e) => e.anonId <= board.studentCount && e.name.trim().length > 0,
+    (e) => e.anonId <= board.studentCount && !e.absent && e.name.trim().length > 0,
   ).length;
 
   return (
@@ -203,11 +205,14 @@ export default function App() {
               <LayoutEditorPanel
                 layout={board.layout}
                 studentCount={board.studentCount}
+                activeStudentCount={board.activeStudentIds.length}
+                absentCount={board.absentCount}
                 activeSeatCount={board.activeSeatCount}
                 roster={board.roster}
                 editSeatsMode={board.editSeatsMode}
                 onToggleEditSeatsMode={() => board.setEditSeatsMode((v) => !v)}
                 onChangeMode={board.setLayoutMode}
+                onApplySchoolPreset={board.applySchoolLevelPreset}
                 onChangeStudentCount={board.updateStudentCount}
                 onChangeGridDimensions={board.updateGridDimensions}
                 onChangeClassName={board.updateClassName}
@@ -225,6 +230,7 @@ export default function App() {
                 hasApiKey={Boolean(board.apiKey)}
                 onParseRules={board.parseNaturalLanguageRules}
                 onAddConstraint={board.addConstraint}
+                onUpdateConstraint={board.updateConstraint}
                 onRemoveConstraint={board.removeConstraint}
                 onTogglePriority={board.toggleConstraintPriority}
                 onToggleEnabled={board.toggleConstraintEnabled}
@@ -274,16 +280,23 @@ export default function App() {
               <ClassroomBoard
                 layout={board.layout}
                 roster={board.roster}
+                anonTags={board.anonTags}
+                history={board.history}
                 constraints={board.constraints}
                 lockedSeats={board.lockedSeats}
                 groupBalanceStats={board.groupBalanceStats}
                 candidates={board.candidates}
+                comparisonMetrics={board.candidateComparisonMetrics}
+                roleLabelsByStudent={board.roleLabelsByStudent}
                 activePlanId={board.activePlanId}
                 onSelectPlan={board.setActivePlanId}
                 activeAssignments={board.activeAssignments}
                 verification={board.liveVerification}
                 conflicts={board.conflicts}
                 isSolving={board.isSolving}
+                isRefining={board.isRefining}
+                lastPerturbationNotice={board.lastPerturbationNotice}
+                onRefineSeating={board.refineCurrentSeating}
                 onApplyConflictResolution={board.applyConflictResolution}
                 engineUsed={board.engineUsed}
                 codeExecutionLog={board.codeExecutionLog}
@@ -311,13 +324,16 @@ export default function App() {
         ) : activeTab === 'ROLES' ? (
           <RoleAssignmentBoard
             classNameLabel={board.layout.className}
-            studentCount={board.studentCount}
-            studentIds={board.studentIds}
+            studentCount={board.activeStudentIds.length}
+            studentIds={board.activeStudentIds}
             roster={board.roster}
             displayMode={board.displayMode}
             onChangeDisplayMode={board.setDisplayMode}
             roles={board.roles}
             roleHistory={board.roleHistory}
+            rolePreferences={board.rolePreferences}
+            onChangeRolePreferences={board.setRolePreferences}
+            preferenceSatisfaction={board.rolePreferenceSatisfaction}
             roleAssignments={board.roleAssignments}
             pinnedRoles={board.pinnedRoles}
             excludedRoles={board.excludedRoles}
@@ -339,7 +355,7 @@ export default function App() {
         ) : (
           <FairnessAnalyticsBoard
             classNameLabel={board.layout.className}
-            studentIds={board.studentIds}
+            studentIds={board.activeStudentIds}
             roster={board.roster}
             displayMode={board.displayMode}
             seatingReport={board.seatingFairnessReport}

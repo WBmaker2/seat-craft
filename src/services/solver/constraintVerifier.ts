@@ -1,18 +1,107 @@
 import type {
   AnonBalanceTagMap,
+  CandidateComparisonMetric,
   ClassroomLayout,
   ConflictDiagnosis,
   ConstraintViolation,
+  LocalRosterMap,
   LockedSeatMap,
   PreviousAssignmentRecord,
   SeatCell,
+  SeatZonePreference,
+  SeatZoneType,
+  SeatingCandidate,
   SeatingConstraint,
   VerificationResult,
 } from '../../types/seating';
 import { extractPartnersAndGroups, getActiveSeats } from '../layout/layoutPresets';
+import { computeGroupBalanceStats } from './groupStats';
 
 function pairKey(a: number, b: number): string {
   return a < b ? `${a}-${b}` : `${b}-${a}`;
+}
+
+export const SEAT_ZONE_LABELS: Record<SeatZoneType, string> = {
+  WINDOW: '창가쪽(1열)',
+  AISLE: '복도쪽(끝열)',
+  CENTER: '중앙열',
+  EXCLUDE_WINDOW: '창가 제외',
+  FRONT_CENTER: '앞줄 중앙(1~2행 중앙열)',
+};
+
+/**
+ * Deterministically evaluates whether a seat cell belongs to a given classroom zone.
+ * Column 1 = window side (left in student view), Column `layout.cols` = hallway/aisle side.
+ */
+export function seatMatchesZone(
+  seat: SeatCell,
+  layout: ClassroomLayout,
+  zone?: SeatZoneType,
+  cols?: number[],
+): boolean {
+  if (cols && cols.length > 0) {
+    return cols.includes(seat.col);
+  }
+  if (!zone) return true;
+
+  const totalCols = Math.max(1, layout.cols);
+  const centerCols = new Set<number>();
+  if (totalCols <= 2) {
+    for (let c = 1; c <= totalCols; c++) centerCols.add(c);
+  } else if (totalCols === 3 || totalCols === 4) {
+    centerCols.add(2);
+    if (totalCols === 4) centerCols.add(3);
+  } else {
+    // Exclude outermost 1 column on each side (or 2 on 8+ cols)
+    const trim = totalCols >= 8 ? 2 : 1;
+    for (let c = 1 + trim; c <= totalCols - trim; c++) {
+      centerCols.add(c);
+    }
+  }
+
+  switch (zone) {
+    case 'WINDOW':
+      return seat.col === 1;
+    case 'AISLE':
+      return seat.col === totalCols;
+    case 'CENTER':
+      return centerCols.has(seat.col);
+    case 'EXCLUDE_WINDOW':
+      return seat.col !== 1;
+    case 'FRONT_CENTER': {
+      const frontMax = layout.rows >= 2 ? 2 : 1;
+      return seat.row <= frontMax && centerCols.has(seat.col);
+    }
+    default:
+      return true;
+  }
+}
+
+export function seatMatchesPreference(
+  seat: SeatCell,
+  layout: ClassroomLayout,
+  pref: Exclude<SeatZonePreference, ''>,
+): boolean {
+  const maxRow = Math.max(2, layout.rows);
+  const frontMax = maxRow >= 4 ? 2 : 1;
+  const backMin = maxRow >= 4 ? maxRow - 1 : maxRow;
+
+  switch (pref) {
+    case 'FRONT':
+      return seat.row <= frontMax;
+    case 'BACK':
+      return seat.row >= backMin;
+    case 'MIDDLE':
+      return seat.row > frontMax && seat.row < backMin;
+    case 'WINDOW':
+      return seatMatchesZone(seat, layout, 'WINDOW');
+    case 'CENTER':
+      return seatMatchesZone(seat, layout, 'CENTER');
+    case 'AISLE':
+      return seatMatchesZone(seat, layout, 'AISLE');
+    default:
+      return true;
+  }
 }
 
 export function isPairViolatingSeparation(
@@ -159,6 +248,27 @@ export function verifySeating(
             type: constraint.type,
             priority: constraint.priority,
             message: `${anonId}번이 지정 행(${rowText}행)이 아닌 ${seat.row}행에 배정되었습니다.`,
+            affectedSeatIds: [seat.seatId],
+            affectedAnonIds: [anonId],
+          });
+        }
+      }
+    } else if (constraint.type === 'PIN_ZONE') {
+      const { zone, cols } = constraint.params;
+      for (const anonId of constraint.targets) {
+        const seat = seatByStudent.get(anonId);
+        if (!seat) continue;
+        if (!seatMatchesZone(seat, layout, zone, cols)) {
+          const zoneLabel = zone
+            ? SEAT_ZONE_LABELS[zone]
+            : cols?.length
+              ? `${cols.join('·')}열`
+              : '지정 구역';
+          currentViolations.push({
+            constraintId: constraint.id,
+            type: constraint.type,
+            priority: constraint.priority,
+            message: `${anonId}번이 지정 구역(${zoneLabel})이 아닌 ${seat.row}행 ${seat.col}열에 배정되었습니다.`,
             affectedSeatIds: [seat.seatId],
             affectedAnonIds: [anonId],
           });
@@ -378,6 +488,39 @@ export function diagnoseConflicts(
           });
         }
       }
+    } else if (c.type === 'PIN_ZONE') {
+      const zoneSeats = activeSeats.filter((s) =>
+        seatMatchesZone(s, layout, c.params.zone, c.params.cols),
+      );
+      const validTargets = c.targets.filter((id) => studentIds.includes(id));
+      if (validTargets.length > zoneSeats.length) {
+        const zLabel = c.params.zone ? SEAT_ZONE_LABELS[c.params.zone] : '지정 구역';
+        conflicts.push({
+          constraintIds: [c.id],
+          reason: `${zLabel} 활성 좌석은 ${zoneSeats.length}석뿐인데 필수 배정 대상이 ${validTargets.length}명입니다.`,
+          suggestion: '해당 구역 제약을 [선호(SOFT)]로 완화하거나 대상 인원을 줄여주세요.',
+          recommendedAction: {
+            type: 'RELAX_TO_SOFT',
+            constraintIds: [c.id],
+            label: '구역 제약을 선호(SOFT)로 완화 후 재탐색',
+          },
+        });
+      }
+      for (const anonId of validTargets) {
+        const lockedSeat = lockedSeatByStudent.get(anonId);
+        if (lockedSeat && !seatMatchesZone(lockedSeat, layout, c.params.zone, c.params.cols)) {
+          conflicts.push({
+            constraintIds: [c.id],
+            reason: `${anonId}번이 ${lockedSeat.seatId}에 좌석 잠금되어 있어 필수 구역 조건과 충돌합니다.`,
+            suggestion: `${lockedSeat.seatId} 좌석 잠금을 해제하거나 구역 제약을 완화해 주세요.`,
+            recommendedAction: {
+              type: 'UNLOCK_SEATS',
+              seatIds: [lockedSeat.seatId],
+              label: `${lockedSeat.seatId} 잠금 해제 후 재탐색`,
+            },
+          });
+        }
+      }
     } else if (c.type === 'SEPARATE_PAIR') {
       for (let i = 0; i < c.targets.length; i++) {
         for (let j = i + 1; j < c.targets.length; j++) {
@@ -564,4 +707,138 @@ export function diagnoseConflicts(
   }
 
   return conflicts;
+}
+
+/**
+ * Evaluates every active unlocked seat as a swap target for `selectedSeatId`,
+ * returning which seats keep 0 HARD constraint violations (Smart Swap guidance).
+ */
+export function computeSafeSwapSeatIds(params: {
+  layout: ClassroomLayout;
+  assignments: Record<string, number>;
+  selectedSeatId: string;
+  constraints: SeatingConstraint[];
+  previousHistory: PreviousAssignmentRecord[];
+  anonTags: AnonBalanceTagMap;
+  lockedSeats: LockedSeatMap;
+}): { safeSeatIds: Set<string>; unsafeReasons: Record<string, string> } {
+  const { layout, assignments, selectedSeatId, constraints, previousHistory, anonTags, lockedSeats } =
+    params;
+  const safeSeatIds = new Set<string>();
+  const unsafeReasons: Record<string, string> = {};
+
+  if (selectedSeatId in lockedSeats) {
+    return { safeSeatIds, unsafeReasons };
+  }
+
+  for (const seat of layout.seats) {
+    if (seat.disabled || seat.seatId === selectedSeatId) continue;
+    if (seat.seatId in lockedSeats) {
+      unsafeReasons[seat.seatId] = '잠금 고정된 좌석';
+      continue;
+    }
+
+    const trial = { ...assignments };
+    const valA = trial[selectedSeatId];
+    const valB = trial[seat.seatId];
+    if (valB === undefined) delete trial[selectedSeatId];
+    else trial[selectedSeatId] = valB;
+    if (valA === undefined) delete trial[seat.seatId];
+    else trial[seat.seatId] = valA;
+
+    const ver = verifySeating(layout, trial, constraints, previousHistory, anonTags);
+    if (ver.hardViolations.length === 0) {
+      safeSeatIds.add(seat.seatId);
+    } else {
+      unsafeReasons[seat.seatId] = ver.hardViolations[0].message;
+    }
+  }
+
+  return { safeSeatIds, unsafeReasons };
+}
+
+/**
+ * Computes side-by-side comparison metrics across candidates A/B/C.
+ */
+export function computeCandidateComparisonMetrics(params: {
+  layout: ClassroomLayout;
+  candidates: SeatingCandidate[];
+  previousHistory: PreviousAssignmentRecord[];
+  roster: LocalRosterMap;
+  anonTags: AnonBalanceTagMap;
+}): CandidateComparisonMetric[] {
+  const { layout, candidates, previousHistory, roster, anonTags } = params;
+  const latest = previousHistory[0] ?? null;
+
+  const latestSeatByStudent = new Map<number, string>();
+  const latestPairSet = new Set<string>();
+  if (latest) {
+    for (const [sid, anonId] of Object.entries(latest.assignments ?? {})) {
+      latestSeatByStudent.set(anonId, sid);
+    }
+    for (const [a, b] of latest.pairs ?? []) {
+      latestPairSet.add(pairKey(a, b));
+    }
+  }
+
+  const seatById = new Map(layout.seats.map((s) => [s.seatId, s]));
+
+  return candidates.map((cand) => {
+    const entries = Object.entries(cand.assignments);
+    let seatMoveRate: number | null = null;
+    let newPartnerRate: number | null = null;
+
+    if (latest && entries.length > 0) {
+      let moved = 0;
+      let compared = 0;
+      for (const [sid, anonId] of entries) {
+        const prevSeat = latestSeatByStudent.get(anonId);
+        if (prevSeat) {
+          compared++;
+          if (prevSeat !== sid) moved++;
+        }
+      }
+      if (compared > 0) {
+        seatMoveRate = Math.round((moved / compared) * 100);
+      }
+
+      const { pairs } = extractPartnersAndGroups(layout, cand.assignments);
+      if (pairs.length > 0 && latestPairSet.size > 0) {
+        const freshCount = pairs.filter(([a, b]) => !latestPairSet.has(pairKey(a, b))).length;
+        newPartnerRate = Math.round((freshCount / pairs.length) * 100);
+      }
+    }
+
+    const groupStats = computeGroupBalanceStats(layout, cand.assignments, roster);
+    const balancedGroupCount = groupStats.filter(
+      (g) => g.isGenderBalanced && g.isLeaderBalanced,
+    ).length;
+
+    let prefTotal = 0;
+    let prefMatched = 0;
+    for (const [sid, anonId] of entries) {
+      const pref = anonTags[anonId]?.preferredZone;
+      if (!pref) continue;
+      const seat = seatById.get(sid);
+      if (!seat) continue;
+      prefTotal++;
+      if (seatMatchesPreference(seat, layout, pref)) {
+        prefMatched++;
+      }
+    }
+    const zonePrefSatisfactionRate =
+      prefTotal > 0 ? Math.round((prefMatched / prefTotal) * 100) : null;
+
+    return {
+      planId: cand.planId,
+      title: cand.title,
+      hardViolations: cand.hardViolations,
+      softScore: cand.softScore,
+      seatMoveRate,
+      newPartnerRate,
+      balancedGroupCount,
+      totalGroupCount: groupStats.length,
+      zonePrefSatisfactionRate,
+    };
+  });
 }

@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const ConstraintTypeSchema = z.enum([
   'PIN_ROWS',
+  'PIN_ZONE',
   'SEPARATE_PAIR',
   'PAIR_TOGETHER',
   'NO_REPEAT_PARTNER',
@@ -12,6 +13,8 @@ export const ConstraintPrioritySchema = z.enum(['HARD', 'SOFT']);
 
 export const ConstraintParamsSchema = z.object({
   rows: z.array(z.number().int().min(1).max(12)).optional(),
+  zone: z.enum(['WINDOW', 'AISLE', 'CENTER', 'EXCLUDE_WINDOW', 'FRONT_CENTER']).optional(),
+  cols: z.array(z.number().int().min(1).max(12)).optional(),
   minDistance: z.number().int().min(1).max(5).optional(),
   includeDiagonal: z.boolean().optional(),
   sameGroupForbidden: z.boolean().optional(),
@@ -74,7 +77,7 @@ export const constraintSetJsonSchema: Record<string, unknown> = {
           id: { type: 'string', description: 'Unique short id such as C1, C2, C3' },
           type: {
             type: 'string',
-            enum: ['PIN_ROWS', 'SEPARATE_PAIR', 'PAIR_TOGETHER', 'NO_REPEAT_PARTNER', 'BALANCE_GROUP'],
+            enum: ['PIN_ROWS', 'PIN_ZONE', 'SEPARATE_PAIR', 'PAIR_TOGETHER', 'NO_REPEAT_PARTNER', 'BALANCE_GROUP'],
           },
           priority: {
             type: 'string',
@@ -92,6 +95,16 @@ export const constraintSetJsonSchema: Record<string, unknown> = {
                 type: 'array',
                 items: { type: 'integer' },
                 description: '1-indexed allowed row numbers for PIN_ROWS (1 is front row).',
+              },
+              zone: {
+                type: 'string',
+                enum: ['WINDOW', 'AISLE', 'CENTER', 'EXCLUDE_WINDOW', 'FRONT_CENTER'],
+                description: 'Classroom zone for PIN_ZONE (WINDOW=col 1, AISLE=col cols or aisle edge, CENTER=middle cols, EXCLUDE_WINDOW=not col 1, FRONT_CENTER=front 1~2 rows + center cols).',
+              },
+              cols: {
+                type: 'array',
+                items: { type: 'integer' },
+                description: 'Optional explicit 1-indexed allowed columns for PIN_ZONE.',
               },
               minDistance: {
                 type: 'integer',

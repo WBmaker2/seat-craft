@@ -2,9 +2,12 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpToLine,
+  Check,
+  Compass,
   History,
   Link2,
   Loader2,
+  Pencil,
   Plus,
   Scale,
   ShieldAlert,
@@ -12,14 +15,17 @@ import {
   Sparkles,
   Trash2,
   Unlink2,
+  X,
 } from 'lucide-react';
 import type {
   ClassroomLayout,
   ConstraintType,
   LocalRosterMap,
+  SeatZoneType,
   SeatingConstraint,
 } from '../types/seating';
 import { anonymizeRuleText } from '../services/privacy/localNameMapper';
+import { ZONE_LABEL_KO } from '../services/gemini/localRuleParser';
 
 interface ConstraintInputPanelProps {
   layout: ClassroomLayout;
@@ -32,6 +38,7 @@ interface ConstraintInputPanelProps {
   hasApiKey: boolean;
   onParseRules: (text: string) => Promise<unknown>;
   onAddConstraint: (constraint: SeatingConstraint) => void;
+  onUpdateConstraint: (id: string, patch: Partial<Omit<SeatingConstraint, 'id'>>) => void;
   onRemoveConstraint: (id: string) => void;
   onTogglePriority: (id: string) => void;
   onToggleEnabled: (id: string) => void;
@@ -40,6 +47,7 @@ interface ConstraintInputPanelProps {
 
 const CONSTRAINT_BADGE: Record<ConstraintType, { label: string; color: string }> = {
   PIN_ROWS: { label: '행 고정', color: 'bg-sky-50 text-sky-800 border-sky-200' },
+  PIN_ZONE: { label: '구역 고정', color: 'bg-teal-50 text-teal-800 border-teal-200' },
   SEPARATE_PAIR: { label: '분리', color: 'bg-rose-50 text-rose-800 border-rose-200' },
   PAIR_TOGETHER: { label: '짝·모둠', color: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
   NO_REPEAT_PARTNER: { label: '중복 금지', color: 'bg-amber-50 text-amber-800 border-amber-200' },
@@ -57,6 +65,7 @@ export function ConstraintInputPanel({
   hasApiKey,
   onParseRules,
   onAddConstraint,
+  onUpdateConstraint,
   onRemoveConstraint,
   onTogglePriority,
   onToggleEnabled,
@@ -66,8 +75,62 @@ export function ConstraintInputPanel({
   const [studentA, setStudentA] = useState('1');
   const [studentB, setStudentB] = useState('2');
   const [pinRowChoice, setPinRowChoice] = useState<'1' | '1-2' | 'last'>('1-2');
+  const [pinZoneChoice, setPinZoneChoice] = useState<SeatZoneType>('WINDOW');
   const [balanceAttr, setBalanceAttr] = useState<'genderTag' | 'traitTag'>('genderTag');
   const [parseError, setParseError] = useState<string | null>(null);
+
+  // Inline constraint edit state
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTargetsStr, setEditTargetsStr] = useState('');
+  const [editRowsStr, setEditRowsStr] = useState('');
+  const [editZone, setEditZone] = useState<SeatZoneType>('WINDOW');
+
+  const startInlineEdit = (c: SeatingConstraint) => {
+    setEditingId(c.id);
+    setEditTargetsStr(c.targets.join(', '));
+    setEditRowsStr((c.params.rows ?? [1]).join(', '));
+    setEditZone(c.params.zone ?? 'WINDOW');
+  };
+
+  const saveInlineEdit = (c: SeatingConstraint) => {
+    const parsedTargets = editTargetsStr
+      .split(/[\s,]+/)
+      .map((s) => Number(s.replace(/\D/g, '')))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= studentCount);
+    const uniqueTargets = [...new Set(parsedTargets)];
+
+    if (c.type === 'PIN_ROWS') {
+      const parsedRows = editRowsStr
+        .split(/[\s,~-]+/)
+        .map((s) => Number(s.replace(/\D/g, '')))
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= layout.rows);
+      const rows = parsedRows.length > 0 ? [...new Set(parsedRows)].sort((a, b) => a - b) : [1];
+      const targets = uniqueTargets.length > 0 ? uniqueTargets : c.targets;
+      const rowText = rows.length === 1 ? `${rows[0]}행` : `${rows.join('·')}행`;
+      onUpdateConstraint(c.id, {
+        targets,
+        params: { ...c.params, rows },
+        label: `${targets.map((n) => `${n}번`).join('·')} ${rowText} 고정`,
+      });
+    } else if (c.type === 'PIN_ZONE') {
+      const targets = uniqueTargets.length > 0 ? uniqueTargets : c.targets;
+      onUpdateConstraint(c.id, {
+        targets,
+        params: { ...c.params, zone: editZone },
+        label: `${targets.map((n) => `${n}번`).join('·')} ${ZONE_LABEL_KO[editZone]} 배치`,
+      });
+    } else if (c.type === 'SEPARATE_PAIR' || c.type === 'PAIR_TOGETHER') {
+      const targets = uniqueTargets.length >= 2 ? uniqueTargets : c.targets;
+      onUpdateConstraint(c.id, {
+        targets,
+        label:
+          c.type === 'SEPARATE_PAIR'
+            ? `${targets.map((n) => `${n}번`).join('·')} 분리 (인접·같은 모둠 금지)`
+            : `${targets[0]}번·${targets[1]}번 짝꿍/같은 모둠 배치`,
+      });
+    }
+    setEditingId(null);
+  };
 
   const anonPreview = useMemo(
     () => anonymizeRuleText(ruleInputText, roster),
@@ -111,6 +174,16 @@ export function ConstraintInputPanel({
         targets: [a],
         params: { rows },
         label: `${a}번 ${rowText} 고정`,
+        enabled: true,
+      });
+    } else if (quickForm === 'PIN_ZONE') {
+      onAddConstraint({
+        id,
+        type: 'PIN_ZONE',
+        priority: 'HARD',
+        targets: [a],
+        params: { zone: pinZoneChoice },
+        label: `${a}번 ${ZONE_LABEL_KO[pinZoneChoice]} 배치`,
         enabled: true,
       });
     } else if (quickForm === 'SEPARATE_PAIR') {
@@ -276,6 +349,18 @@ export function ConstraintInputPanel({
           </button>
           <button
             type="button"
+            onClick={() => setQuickForm(quickForm === 'PIN_ZONE' ? null : 'PIN_ZONE')}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+              quickForm === 'PIN_ZONE'
+                ? 'border-[#1F4A3C] bg-[#1F4A3C] text-white'
+                : 'border-[#D8D3C8] bg-[#FAF9F5] text-[#2A3933] hover:bg-[#EFECE4]'
+            }`}
+          >
+            <Compass className="h-3 w-3" />
+            구역 고정
+          </button>
+          <button
+            type="button"
             onClick={() => setQuickForm(quickForm === 'SEPARATE_PAIR' ? null : 'SEPARATE_PAIR')}
             className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
               quickForm === 'SEPARATE_PAIR'
@@ -358,6 +443,34 @@ export function ConstraintInputPanel({
               </>
             )}
 
+            {quickForm === 'PIN_ZONE' && (
+              <>
+                <input
+                  type="number"
+                  min={1}
+                  max={studentCount}
+                  value={studentA}
+                  onChange={(e) => setStudentA(e.target.value)}
+                  aria-label="구역 고정 학생 번호"
+                  className="tabular-nums w-14 rounded border border-[#CFCAC0] bg-white px-2 py-1 text-center font-bold"
+                />
+                <span>번을</span>
+                <select
+                  value={pinZoneChoice}
+                  onChange={(e) => setPinZoneChoice(e.target.value as SeatZoneType)}
+                  aria-label="교실 구역 선택"
+                  className="rounded border border-[#CFCAC0] bg-white px-2 py-1 font-medium"
+                >
+                  {(Object.keys(ZONE_LABEL_KO) as SeatZoneType[]).map((z) => (
+                    <option key={z} value={z}>
+                      {ZONE_LABEL_KO[z]}
+                    </option>
+                  ))}
+                </select>
+                <span>배치</span>
+              </>
+            )}
+
             {(quickForm === 'SEPARATE_PAIR' || quickForm === 'PAIR_TOGETHER') && (
               <>
                 <input
@@ -434,10 +547,82 @@ export function ConstraintInputPanel({
           <ul className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
             {constraints.map((c) => {
               const badge = CONSTRAINT_BADGE[c.type];
+              const isEditing = editingId === c.id;
+              const isEditable =
+                c.type === 'PIN_ROWS' ||
+                c.type === 'PIN_ZONE' ||
+                c.type === 'SEPARATE_PAIR' ||
+                c.type === 'PAIR_TOGETHER';
+
+              if (isEditing) {
+                return (
+                  <li
+                    key={c.id}
+                    className="rounded-lg border border-[#1F4A3C] bg-[#F4F8F6] p-2.5 text-xs space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.color}`}>
+                        {badge.label} 수정
+                      </span>
+                      <input
+                        type="text"
+                        value={editTargetsStr}
+                        onChange={(e) => setEditTargetsStr(e.target.value)}
+                        aria-label="대상 학생 번호 수정"
+                        placeholder="예: 3, 11"
+                        className="w-24 rounded border border-[#CFCAC0] bg-white px-2 py-1 text-xs font-bold tabular-nums"
+                      />
+                      {c.type === 'PIN_ROWS' && (
+                        <input
+                          type="text"
+                          value={editRowsStr}
+                          onChange={(e) => setEditRowsStr(e.target.value)}
+                          aria-label="허용 행 수정"
+                          placeholder="행 예: 1, 2"
+                          className="w-20 rounded border border-[#CFCAC0] bg-white px-2 py-1 text-xs font-bold tabular-nums"
+                        />
+                      )}
+                      {c.type === 'PIN_ZONE' && (
+                        <select
+                          value={editZone}
+                          onChange={(e) => setEditZone(e.target.value as SeatZoneType)}
+                          aria-label="허용 구역 수정"
+                          className="rounded border border-[#CFCAC0] bg-white px-2 py-1 text-xs font-medium"
+                        >
+                          {(Object.keys(ZONE_LABEL_KO) as SeatZoneType[]).map((z) => (
+                            <option key={z} value={z}>
+                              {ZONE_LABEL_KO[z]}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <div className="ml-auto flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => saveInlineEdit(c)}
+                          aria-label="제약 수정 저장"
+                          className="rounded bg-[#1F4A3C] p-1 text-white hover:bg-[#15352B]"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          aria-label="제약 수정 취소"
+                          className="rounded border border-[#CFCAC0] bg-white p-1 text-[#5B6B64]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </li>
+                );
+              }
+
               return (
                 <li
                   key={c.id}
-                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs transition ${
                     c.enabled
                       ? 'border-[#E2DDD3] bg-[#FCFBF8]'
                       : 'border-[#ECE9E1] bg-[#F5F3EE] opacity-55'
@@ -473,6 +658,18 @@ export function ConstraintInputPanel({
                   >
                     {c.priority === 'HARD' ? '필수' : '선호'}
                   </button>
+
+                  {isEditable && (
+                    <button
+                      type="button"
+                      onClick={() => startInlineEdit(c)}
+                      aria-label={`${c.label} 수정`}
+                      title="인라인 수정"
+                      className="shrink-0 rounded p-1 text-[#8A9791] transition hover:bg-[#EAE6DC] hover:text-[#18221E]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                  )}
 
                   <button
                     type="button"

@@ -155,13 +155,17 @@ export function assertNoRealNamesInPayload(
 export function extractAnonBalanceTags(roster: LocalRosterMap): AnonBalanceTagMap {
   const tags: AnonBalanceTagMap = {};
   for (const entry of Object.values(roster)) {
+    if (entry.absent) continue;
     const g = entry.genderTag === 'M' || entry.genderTag === 'F' ? entry.genderTag : undefined;
     const t =
       entry.traitTag === 'leader' || entry.traitTag === 'helper' ? entry.traitTag : undefined;
-    if (g || t) {
+    const z =
+      entry.preferredZone && entry.preferredZone.length > 0 ? entry.preferredZone : undefined;
+    if (g || t || z) {
       tags[entry.anonId] = {
         ...(g ? { genderTag: g } : {}),
         ...(t ? { traitTag: t } : {}),
+        ...(z ? { preferredZone: z } : {}),
       };
     }
   }

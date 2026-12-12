@@ -7,6 +7,7 @@ import {
   ClipboardList,
   Download,
   FileText,
+  Heart,
   History,
   Image as ImageIcon,
   Pin,
@@ -24,6 +25,8 @@ import type {
   LocalRosterMap,
   RoleCategory,
   RoleHistoryRecord,
+  RolePreferenceMap,
+  RolePreferenceSatisfaction,
   RoleVerificationResult,
 } from '../types/seating';
 import { downloadRoleHwpx } from '../services/export/roleHwpxBuilder';
@@ -38,6 +41,9 @@ interface RoleAssignmentBoardProps {
   onChangeDisplayMode: (mode: DisplayMode) => void;
   roles: ClassroomRole[];
   roleHistory: RoleHistoryRecord[];
+  rolePreferences: RolePreferenceMap;
+  onChangeRolePreferences: (next: RolePreferenceMap) => void;
+  preferenceSatisfaction: RolePreferenceSatisfaction;
   roleAssignments: Record<number, string>;
   pinnedRoles: Record<number, string>;
   excludedRoles: Record<number, string[]>;
@@ -73,6 +79,9 @@ export function RoleAssignmentBoard({
   onChangeDisplayMode,
   roles,
   roleHistory,
+  rolePreferences,
+  onChangeRolePreferences,
+  preferenceSatisfaction,
   roleAssignments,
   pinnedRoles,
   excludedRoles,
@@ -102,6 +111,62 @@ export function RoleAssignmentBoard({
   const [exclStudent, setExclStudent] = useState('1');
   const [exclRoleId, setExclRoleId] = useState(roles[0]?.id ?? '');
   const [exportingHwpx, setExportingHwpx] = useState(false);
+
+  // 1st/2nd/3rd choice preference paste builder
+  const [showPrefPaste, setShowPrefPaste] = useState(false);
+  const [prefBulkText, setPrefBulkText] = useState('');
+
+  const prefStudentCount = useMemo(
+    () =>
+      Object.values(rolePreferences).filter((arr) => Array.isArray(arr) && arr.length > 0).length,
+    [rolePreferences],
+  );
+
+  const applyPreferencePaste = () => {
+    const lines = prefBulkText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const next: RolePreferenceMap = { ...rolePreferences };
+
+    const findRoleId = (token: string): string | null => {
+      const clean = token.trim().replace(/\s+/g, '');
+      if (!clean) return null;
+      const exact = roles.find((r) => r.name.replace(/\s+/g, '') === clean || r.id === clean);
+      if (exact) return exact.id;
+      const partial = roles.find(
+        (r) =>
+          r.name.replace(/\s+/g, '').includes(clean) || clean.includes(r.name.replace(/\s+/g, '')),
+      );
+      return partial?.id ?? null;
+    };
+
+    for (const line of lines) {
+      const m = line.match(/^(\d{1,2})\s*번?\s*[:,\t ]+(.+)$/);
+      if (!m) continue;
+      const anonId = Number(m[1]);
+      if (!studentIds.includes(anonId)) continue;
+      const tokens = m[2]
+        .split(/[,/\t|]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const matchedIds: string[] = [];
+      for (const tok of tokens) {
+        const rid = findRoleId(tok);
+        if (rid && !matchedIds.includes(rid)) {
+          matchedIds.push(rid);
+        }
+        if (matchedIds.length >= 3) break;
+      }
+      if (matchedIds.length > 0) {
+        next[anonId] = matchedIds;
+      }
+    }
+
+    onChangeRolePreferences(next);
+    setPrefBulkText('');
+    setShowPrefPaste(false);
+  };
 
   const totalCapacity = useMemo(
     () => roles.reduce((sum, r) => sum + r.capacity, 0),
@@ -354,6 +419,60 @@ export function RoleAssignmentBoard({
             </select>
           </label>
 
+          {/* 1st/2nd/3rd Choice Preference Survey Import */}
+          <div className="pt-2 border-t border-[#EFECE4] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#1F4A3C]">
+                <Heart className="h-3.5 w-3.5" />
+                학생 희망 지망 (1·2·3지망 · {prefStudentCount}명 등록)
+              </span>
+              <div className="flex items-center gap-1.5">
+                {prefStudentCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeRolePreferences({})}
+                    className="text-[11px] font-medium text-[#7A8781] hover:text-red-600"
+                  >
+                    초기화
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowPrefPaste((v) => !v)}
+                  className="rounded border border-[#D4CFC3] bg-[#F7F5F0] px-2 py-0.5 text-[11px] font-semibold text-[#18221E] hover:bg-[#EAE6DC]"
+                >
+                  {showPrefPaste ? '닫기' : '지망 일괄 입력'}
+                </button>
+              </div>
+            </div>
+
+            {showPrefPaste && (
+              <div className="rounded-lg border border-[#D8D3C8] bg-[#FAF8F4] p-2.5 space-y-2 text-xs">
+                <p className="text-[11px] text-[#5B6B64]">
+                  구글폼·엑셀 결과를 한 줄에 한 명씩 붙여넣으세요. 예:{' '}
+                  <code className="font-mono">1 칠판, 급식, 에너지</code>
+                </p>
+                <textarea
+                  rows={4}
+                  value={prefBulkText}
+                  onChange={(e) => setPrefBulkText(e.target.value)}
+                  placeholder={`1 칠판, 급식, 에너지\n2 태블릿, 체육, 도서\n3 학습지, 환기, 식물`}
+                  aria-label="역할 1·2·3지망 일괄 입력"
+                  className="w-full rounded border border-[#CFCAC0] bg-white p-2 text-xs"
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={applyPreferencePaste}
+                    className="rounded-md bg-[#1F4A3C] px-3 py-1 text-xs font-bold text-white hover:bg-[#15352B]"
+                  >
+                    지망 반영
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Add student role exclusion */}
           <div className="pt-2 border-t border-[#EFECE4] space-y-2">
             <span className="block text-[11px] font-semibold text-[#5B6B64]">
@@ -508,6 +627,24 @@ export function RoleAssignmentBoard({
             </button>
           </div>
         </div>
+
+        {/* Preference Satisfaction Banner */}
+        {hasAssignments && preferenceSatisfaction.totalWithPrefs > 0 && (
+          <div className="no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/75 px-4 py-2.5 text-xs text-emerald-950">
+            <div className="flex items-center gap-2 font-bold">
+              <Heart className="h-4 w-4 text-emerald-700" />
+              <span>학생 희망 지망 만족도 리포트 ({preferenceSatisfaction.totalWithPrefs}명 응답 기준)</span>
+            </div>
+            <div className="flex items-center gap-2 tabular-nums font-bold">
+              <span className="rounded-md bg-white border border-emerald-300 px-2 py-0.5 text-emerald-900">
+                1지망 배정 {preferenceSatisfaction.firstChoiceRate}% ({preferenceSatisfaction.firstChoiceCount}명)
+              </span>
+              <span className="rounded-md bg-white border border-emerald-300 px-2 py-0.5 text-emerald-900">
+                3지망 이내 {preferenceSatisfaction.top3ChoiceRate}% ({preferenceSatisfaction.top3ChoiceCount}명)
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Error / Violations */}
         {roleSolveError && (

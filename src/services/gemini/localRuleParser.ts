@@ -1,4 +1,12 @@
-import type { ClassroomLayout, SeatingConstraint } from '../../types/seating';
+import type { ClassroomLayout, SeatZoneType, SeatingConstraint } from '../../types/seating';
+
+export const ZONE_LABEL_KO: Record<SeatZoneType, string> = {
+  WINDOW: '창가쪽 (1열)',
+  AISLE: '복도쪽 (끝열)',
+  CENTER: '중앙열',
+  EXCLUDE_WINDOW: '창가 제외',
+  FRONT_CENTER: '앞줄 중앙 (1~2행 중앙열)',
+};
 
 /**
  * Deterministic local Korean rule parser for offline / no-API-key mode.
@@ -21,10 +29,25 @@ export function parseConstraintsLocally(
   const nextId = () => `L${Date.now().toString(36).slice(-3)}_${seq++}`;
 
   const extractStudentNumbers = (clause: string): number[] => {
-    // Remove row expressions like "1~2행", "1,2열", "1줄" before grabbing student numbers
-    const withoutRows = clause.replace(/\d+(?:\s*[~-]\s*\d+)?\s*(?:행|열|줄|개월|달)/g, ' ');
+    // Remove row/month expressions like "1~2행", "3열", "1줄" before grabbing student numbers
+    const withoutRows = clause.replace(/\d+(?:\s*[~-]\s*\d+)?\s*(?:행|열|줄|개월|달|칸|분단|모둠)/g, ' ');
     const nums: number[] = [];
-    const matches = withoutRows.matchAll(/(\d{1,2})\s*(?:번)?/g);
+
+    // Expand student number ranges like "1번~5번" or "1~4번"
+    const rangeExpanded = withoutRows.replace(
+      /(\d{1,2})\s*번?\s*(?:~|-|부터)\s*(\d{1,2})\s*번(?:\s*까지)?/g,
+      (_m, s1: string, s2: string) => {
+        const start = Number(s1);
+        const end = Number(s2);
+        const expanded: number[] = [];
+        for (let k = Math.min(start, end); k <= Math.max(start, end); k++) {
+          expanded.push(k);
+        }
+        return ` ${expanded.map((n) => `${n}번`).join(' ')} `;
+      },
+    );
+
+    const matches = rangeExpanded.matchAll(/(\d{1,2})\s*(?:번)?/g);
     for (const m of matches) {
       const n = Number(m[1]);
       if (validSet.has(n) && !nums.includes(n)) {
@@ -113,7 +136,36 @@ export function parseConstraintsLocally(
       continue;
     }
 
-    // 5. PIN_ROWS
+    // 5. PIN_ZONE (window / aisle / center / exclude-window / front-center)
+    if (/창가|복도|중앙|가운데/.test(clause)) {
+      if (targets.length >= 1) {
+        let zone: SeatZoneType = 'CENTER';
+        if (/창가\s*(?:제외|금지|말고|피해|안\s*되)/.test(clause)) {
+          zone = 'EXCLUDE_WINDOW';
+        } else if (/(?:앞줄|앞쪽|맨\s*앞|시력).*(?:중앙|가운데)|(?:중앙|가운데).*(?:앞줄|앞쪽)/.test(clause)) {
+          zone = 'FRONT_CENTER';
+        } else if (/창가/.test(clause)) {
+          zone = 'WINDOW';
+        } else if (/복도/.test(clause)) {
+          zone = 'AISLE';
+        } else {
+          zone = 'CENTER';
+        }
+
+        results.push({
+          id: nextId(),
+          type: 'PIN_ZONE',
+          priority,
+          targets,
+          params: { zone },
+          label: `${targets.map((n) => `${n}번`).join('·')} ${ZONE_LABEL_KO[zone]} 배치`,
+          enabled: true,
+        });
+      }
+      continue;
+    }
+
+    // 6. PIN_ROWS
     if (/앞줄|뒷줄|맨\s*앞|맨\s*뒤|행|열|줄|시력|칠판\s*앞|교탁\s*앞|고정/.test(clause)) {
       if (targets.length >= 1) {
         let rows: number[] = [1];

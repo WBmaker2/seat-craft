@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import type {
   ClassroomLayout,
+  ExportTheme,
   LocalRosterMap,
   PageOrientation,
   PerspectiveExportMode,
@@ -18,6 +19,8 @@ export interface BuildHwpxOptions {
   orientation?: PageOrientation;
   showNames?: boolean;
   subtitle?: string;
+  theme?: ExportTheme;
+  roleLabelsByStudent?: Record<number, string>;
 }
 
 /**
@@ -44,7 +47,9 @@ export async function buildSeatingHwpxBytes(options: BuildHwpxOptions): Promise<
   zip.file('settings.xml', buildSettingsXml(), { compression: 'DEFLATE' });
   zip.file('META-INF/container.xml', buildContainerXml(), { compression: 'DEFLATE' });
   zip.file('Contents/content.hpf', buildContentHpf(title, nowIso), { compression: 'DEFLATE' });
-  zip.file('Contents/header.xml', buildHeaderXml(), { compression: 'DEFLATE' });
+  zip.file('Contents/header.xml', buildHeaderXml(options.theme ?? 'CLASSIC'), {
+    compression: 'DEFLATE',
+  });
   zip.file(
     'Contents/section0.xml',
     buildSeatingSectionXml({
@@ -55,6 +60,7 @@ export async function buildSeatingHwpxBytes(options: BuildHwpxOptions): Promise<
       orientation,
       showNames,
       subtitle: options.subtitle,
+      roleLabelsByStudent: options.roleLabelsByStudent,
     }),
     { compression: 'DEFLATE' },
   );

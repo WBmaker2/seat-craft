@@ -1,14 +1,29 @@
-import { Grid2X2, LayoutGrid, SquareDashedMousePointer, Users, ShieldCheck } from 'lucide-react';
-import type { ClassroomLayout, LayoutMode, LocalRosterMap } from '../types/seating';
+import {
+  GraduationCap,
+  Grid2X2,
+  LayoutGrid,
+  SquareDashedMousePointer,
+  Users,
+  ShieldCheck,
+} from 'lucide-react';
+import type {
+  ClassroomLayout,
+  LayoutMode,
+  LocalRosterMap,
+  SchoolLevelPreset,
+} from '../types/seating';
 
 interface LayoutEditorPanelProps {
   layout: ClassroomLayout;
   studentCount: number;
+  activeStudentCount: number;
+  absentCount: number;
   activeSeatCount: number;
   roster: LocalRosterMap;
   editSeatsMode: boolean;
   onToggleEditSeatsMode: () => void;
   onChangeMode: (mode: LayoutMode, groupSize?: 4 | 6) => void;
+  onApplySchoolPreset: (preset: SchoolLevelPreset) => void;
   onChangeStudentCount: (count: number) => void;
   onChangeGridDimensions: (rows: number, cols: number) => void;
   onChangeClassName: (name: string) => void;
@@ -26,27 +41,31 @@ const PRESET_OPTIONS: Array<{
   { key: 'G4', label: '4인 모둠형', sub: '협동학습 2×2 모둠', mode: 'GROUPS', groupSize: 4 },
   { key: 'G6', label: '6인 모둠형', sub: '프로젝트 2×3 모둠', mode: 'GROUPS', groupSize: 6 },
   { key: 'U', label: 'ㄷ자 토론형', sub: '중앙 개방 토의 배치', mode: 'U_SHAPE' },
+  { key: 'EXAM', label: '시험 대형 (1인)', sub: '중·고등 단독 책상·전열 통로', mode: 'EXAM' },
   { key: 'CUSTOM', label: '직접 설계 (CUSTOM)', sub: '통로·모둠·빈자리 자유 편집', mode: 'CUSTOM' },
 ];
 
 export function LayoutEditorPanel({
   layout,
   studentCount,
+  activeStudentCount,
+  absentCount,
   activeSeatCount,
   roster,
   editSeatsMode,
   onToggleEditSeatsMode,
   onChangeMode,
+  onApplySchoolPreset,
   onChangeStudentCount,
   onChangeGridDimensions,
   onChangeClassName,
   onOpenRosterModal,
 }: LayoutEditorPanelProps) {
   const registeredNameCount = Object.values(roster).filter(
-    (entry) => entry.anonId <= studentCount && entry.name.trim().length > 0,
+    (entry) => entry.anonId <= studentCount && !entry.absent && entry.name.trim().length > 0,
   ).length;
 
-  const seatShortage = activeSeatCount < studentCount;
+  const seatShortage = activeSeatCount < activeStudentCount;
 
   return (
     <section className="rounded-xl border border-[#DEDAD0] bg-white p-4 shadow-xs">
@@ -63,7 +82,8 @@ export function LayoutEditorPanel({
           <ShieldCheck className="h-3.5 w-3.5" />
           <span>로컬 명단</span>
           <span className="tabular-nums rounded bg-[#1F4A3C]/10 px-1.5 py-0.5 text-[11px]">
-            {registeredNameCount}/{studentCount}
+            {registeredNameCount}/{activeStudentCount}
+            {absentCount > 0 ? ` · 결번${absentCount}` : ''}
           </span>
         </button>
       </div>
@@ -122,9 +142,31 @@ export function LayoutEditorPanel({
 
         {seatShortage && (
           <p className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700">
-            활성 좌석({activeSeatCount}석)이 학생 수({studentCount}명)보다 부족합니다. 행/열을 늘리거나 빈자리를 활성화해 주세요.
+            활성 좌석({activeSeatCount}석)이 재적 학생 수({activeStudentCount}명)보다 부족합니다. 행/열을 늘리거나 빈자리를 활성화해 주세요.
           </p>
         )}
+
+        {/* School-level quick presets */}
+        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#EAE6DC] bg-[#FAF8F4] px-2.5 py-2 text-[11px]">
+          <GraduationCap className="h-3.5 w-3.5 shrink-0 text-[#1F4A3C]" />
+          <span className="font-bold text-[#4E5E57]">학교급 퀵:</span>
+          {(
+            [
+              { id: 'ELEMENTARY_LOWER', label: '초등 저학년(짝)' },
+              { id: 'ELEMENTARY_UPPER', label: '초등 고학년(모둠)' },
+              { id: 'MIDDLE_HIGH_EXAM', label: '중·고등(시험대형)' },
+            ] as const
+          ).map((sp) => (
+            <button
+              key={sp.id}
+              type="button"
+              onClick={() => onApplySchoolPreset(sp.id)}
+              className="rounded border border-[#D4CFC3] bg-white px-2 py-0.5 font-semibold text-[#18221E] transition hover:border-[#1F4A3C] hover:bg-[#EBF3EF]"
+            >
+              {sp.label}
+            </button>
+          ))}
+        </div>
 
         {/* Layout Mode Presets */}
         <div>
@@ -140,8 +182,6 @@ export function LayoutEditorPanel({
                   type="button"
                   onClick={() => onChangeMode(opt.mode, opt.groupSize)}
                   className={`rounded-lg border px-2.5 py-2 text-left transition ${
-                    opt.mode === 'CUSTOM' ? 'col-span-2' : ''
-                  } ${
                     isSelected
                       ? 'border-[#1F4A3C] bg-[#1F4A3C] text-white shadow-xs'
                       : 'border-[#DDD8CE] bg-[#FAF9F5] text-[#18221E] hover:border-[#B8B1A3] hover:bg-[#F3F0E8]'

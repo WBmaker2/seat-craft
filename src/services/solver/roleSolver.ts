@@ -1,6 +1,8 @@
 import type {
   ClassroomRole,
   RoleHistoryRecord,
+  RolePreferenceMap,
+  RolePreferenceSatisfaction,
   RoleVerificationResult,
   RoleViolation,
 } from '../../types/seating';
@@ -91,6 +93,7 @@ export interface RoleSolveParams {
   excludedRoles: Record<number, string[]>;
   history: RoleHistoryRecord[];
   noRepeatLookbackMonths: number;
+  preferences?: RolePreferenceMap;
   seed?: number;
 }
 
@@ -99,7 +102,54 @@ export interface RoleSolveOutput {
   /** Map of anonId -> roleId */
   assignments: Record<number, string>;
   verification: RoleVerificationResult;
+  preferenceSatisfaction?: RolePreferenceSatisfaction;
   errorReason?: string;
+}
+
+const PREF_WEIGHTS = [100, 60, 30];
+
+export function preferenceScoreFor(
+  anonId: number,
+  roleId: string,
+  preferences?: RolePreferenceMap,
+): number {
+  const list = preferences?.[anonId];
+  if (!list || list.length === 0) return 0;
+  const idx = list.indexOf(roleId);
+  return idx >= 0 && idx < PREF_WEIGHTS.length ? PREF_WEIGHTS[idx] : 0;
+}
+
+export function computeRolePreferenceSatisfaction(
+  studentIds: number[],
+  assignments: Record<number, string>,
+  preferences?: RolePreferenceMap,
+): RolePreferenceSatisfaction {
+  let totalWithPrefs = 0;
+  let firstChoiceCount = 0;
+  let top3ChoiceCount = 0;
+
+  for (const anonId of studentIds) {
+    const prefs = preferences?.[anonId]?.filter(Boolean) ?? [];
+    if (prefs.length === 0) continue;
+    totalWithPrefs++;
+    const assigned = assignments[anonId];
+    if (!assigned) continue;
+    const rank = prefs.indexOf(assigned);
+    if (rank === 0) {
+      firstChoiceCount++;
+      top3ChoiceCount++;
+    } else if (rank > 0 && rank < 3) {
+      top3ChoiceCount++;
+    }
+  }
+
+  return {
+    totalWithPrefs,
+    firstChoiceCount,
+    top3ChoiceCount,
+    firstChoiceRate: totalWithPrefs > 0 ? Math.round((firstChoiceCount / totalWithPrefs) * 100) : 0,
+    top3ChoiceRate: totalWithPrefs > 0 ? Math.round((top3ChoiceCount / totalWithPrefs) * 100) : 0,
+  };
 }
 
 export function buildForbiddenRolesMap(
@@ -300,7 +350,17 @@ export function solveRoleAssignments(params: RoleSolveParams): RoleSolveOutput {
     if (++steps > maxSteps) return false;
 
     const anonId = ordered[idx];
-    const candidates = shuffle(allowedByStudent.get(anonId) ?? [], rand);
+    const shuffled = shuffle(allowedByStudent.get(anonId) ?? [], rand);
+    // Prioritize preferred choices first if preferences exist
+    const prefs = params.preferences?.[anonId];
+    const candidates =
+      prefs && prefs.length > 0
+        ? shuffled.sort(
+            (rA, rB) =>
+              preferenceScoreFor(anonId, rB, params.preferences) -
+              preferenceScoreFor(anonId, rA, params.preferences),
+          )
+        : shuffled;
 
     for (const roleId of candidates) {
       const rem = remainingCap.get(roleId) ?? 0;
@@ -329,14 +389,59 @@ export function solveRoleAssignments(params: RoleSolveParams): RoleSolveOutput {
     };
   }
 
+  // 2-opt preference satisfaction optimization (preserving 0 HARD violations & exact capacities)
+  if (params.preferences && Object.keys(params.preferences).length > 0 && unpinnedStudents.length >= 2) {
+    const allowedSets = new Map<number, Set<string>>();
+    for (const [id, arr] of allowedByStudent.entries()) {
+      allowedSets.set(id, new Set(arr));
+    }
+
+    let improved = true;
+    let passes = 0;
+    while (improved && passes < 12) {
+      improved = false;
+      passes++;
+      for (let i = 0; i < unpinnedStudents.length; i++) {
+        for (let j = i + 1; j < unpinnedStudents.length; j++) {
+          const a = unpinnedStudents[i];
+          const b = unpinnedStudents[j];
+          const roleA = assignments[a];
+          const roleB = assignments[b];
+          if (!roleA || !roleB || roleA === roleB) continue;
+          if (!allowedSets.get(a)?.has(roleB) || !allowedSets.get(b)?.has(roleA)) continue;
+
+          const curScore =
+            preferenceScoreFor(a, roleA, params.preferences) +
+            preferenceScoreFor(b, roleB, params.preferences);
+          const swapScore =
+            preferenceScoreFor(a, roleB, params.preferences) +
+            preferenceScoreFor(b, roleA, params.preferences);
+
+          if (swapScore > curScore) {
+            assignments[a] = roleB;
+            assignments[b] = roleA;
+            improved = true;
+          }
+        }
+      }
+    }
+  }
+
   const verification = verifyRoleAssignments({
     ...params,
     assignments,
   });
 
+  const preferenceSatisfaction = computeRolePreferenceSatisfaction(
+    studentIds,
+    assignments,
+    params.preferences,
+  );
+
   return {
     feasible: verification.isFeasible,
     assignments,
     verification,
+    preferenceSatisfaction,
   };
 }

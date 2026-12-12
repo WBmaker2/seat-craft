@@ -6,14 +6,18 @@ import {
   BookOpen,
   CheckCircle2,
   Code2,
+  Columns3,
   Download,
   Eye,
   FileText,
   FlipVertical2,
   Image as ImageIcon,
   Info,
+  Loader2,
   Lock,
+  MessageSquarePlus,
   Paintbrush,
+  Palette,
   Pin,
   Presentation,
   Printer,
@@ -23,13 +27,17 @@ import {
   Undo2,
   Unlock,
   Wand2,
+  X,
 } from 'lucide-react';
 import type {
+  AnonBalanceTagMap,
+  CandidateComparisonMetric,
   ClassroomLayout,
   ConflictDiagnosis,
   ConflictResolutionAction,
   CustomEditTool,
   DisplayMode,
+  ExportTheme,
   GroupBalanceStat,
   LocalRosterMap,
   LockedSeatMap,
@@ -37,6 +45,7 @@ import type {
   PerspectiveExportMode,
   PerspectiveMode,
   PipelineSolveOutput,
+  PreviousAssignmentRecord,
   SeatCell,
   SeatingCandidate,
   SeatingConstraint,
@@ -45,21 +54,30 @@ import type {
 import { buildVisualGridOrder } from '../services/export/templates/seatingSectionXml';
 import { downloadSeatingHwpx } from '../services/export/seatingHwpxBuilder';
 import { exportSeatingPng } from '../services/export/canvasPngExporter';
+import { computeSafeSwapSeatIds } from '../services/solver/constraintVerifier';
+import { CandidateComparisonPanel } from './CandidateComparisonPanel';
 import { GroupBalanceSummary } from './GroupBalanceSummary';
 
 interface ClassroomBoardProps {
   layout: ClassroomLayout;
   roster: LocalRosterMap;
+  anonTags: AnonBalanceTagMap;
+  history: PreviousAssignmentRecord[];
   constraints: SeatingConstraint[];
   lockedSeats: LockedSeatMap;
   groupBalanceStats: GroupBalanceStat[];
   candidates: SeatingCandidate[];
+  comparisonMetrics: CandidateComparisonMetric[];
+  roleLabelsByStudent: Record<number, string>;
   activePlanId: 'A' | 'B' | 'C';
   onSelectPlan: (planId: 'A' | 'B' | 'C') => void;
   activeAssignments: Record<string, number>;
   verification: VerificationResult | null;
   conflicts: ConflictDiagnosis[];
   isSolving: boolean;
+  isRefining: boolean;
+  lastPerturbationNotice: string | null;
+  onRefineSeating: (instructionText: string) => Promise<unknown>;
   onApplyConflictResolution: (action: ConflictResolutionAction) => void;
   engineUsed: PipelineSolveOutput['engineUsed'] | null;
   codeExecutionLog?: string;
@@ -103,16 +121,23 @@ function groupStyleClass(groupId?: string): string {
 export function ClassroomBoard({
   layout,
   roster,
+  anonTags,
+  history,
   constraints,
   lockedSeats,
   groupBalanceStats,
   candidates,
+  comparisonMetrics,
+  roleLabelsByStudent,
   activePlanId,
   onSelectPlan,
   activeAssignments,
   verification,
   conflicts,
   isSolving,
+  isRefining,
+  lastPerturbationNotice,
+  onRefineSeating,
   onApplyConflictResolution,
   engineUsed,
   codeExecutionLog,
@@ -139,6 +164,10 @@ export function ClassroomBoard({
   const [dragOverSeatId, setDragOverSeatId] = useState<string | null>(null);
   const [selectedSeatId, setSelectedSeatId] = useState<string | null>(null);
   const [orientation, setOrientation] = useState<PageOrientation>('LANDSCAPE');
+  const [exportTheme, setExportTheme] = useState<ExportTheme>('CLASSIC');
+  const [includeRolesOnExport, setIncludeRolesOnExport] = useState(false);
+  const [showCompareTable, setShowCompareTable] = useState(false);
+  const [refineText, setRefineText] = useState('');
   const [showCodeLog, setShowCodeLog] = useState(false);
   const [exportingHwpx, setExportingHwpx] = useState<PerspectiveExportMode | null>(null);
   const [customTool, setCustomTool] = useState<CustomEditTool>('DISABLE');
@@ -197,6 +226,31 @@ export function ClassroomBoard({
   }, [constraints]);
 
   const hasAssignments = Object.keys(activeAssignments).length > 0;
+  const hasAnyRoleLabels = Object.keys(roleLabelsByStudent).length > 0;
+
+  // Smart Swap: compute which seats keep 0 HARD violations when swapped with selectedSeatId
+  const smartSwapInfo = useMemo(() => {
+    if (!selectedSeatId || editSeatsMode || !hasAssignments) return null;
+    return computeSafeSwapSeatIds({
+      layout,
+      assignments: activeAssignments,
+      selectedSeatId,
+      constraints,
+      previousHistory: history,
+      anonTags,
+      lockedSeats,
+    });
+  }, [activeAssignments, anonTags, constraints, editSeatsMode, hasAssignments, history, layout, lockedSeats, selectedSeatId]);
+
+  const handleRefineSubmit = async () => {
+    if (!refineText.trim() || isRefining) return;
+    try {
+      await onRefineSeating(refineText.trim());
+      setRefineText('');
+    } catch {
+      // Toast already shown by hook
+    }
+  };
 
   const handleSeatClick = (seat: SeatCell) => {
     if (editSeatsMode) {
@@ -233,6 +287,8 @@ export function ClassroomBoard({
         perspective: mode,
         orientation,
         showNames: displayMode !== 'ANON_ONLY',
+        theme: exportTheme,
+        roleLabelsByStudent: includeRolesOnExport ? roleLabelsByStudent : undefined,
       });
     } finally {
       setExportingHwpx(null);
@@ -247,6 +303,8 @@ export function ClassroomBoard({
       roster,
       perspective,
       displayMode,
+      theme: exportTheme,
+      roleLabelsByStudent: includeRolesOnExport ? roleLabelsByStudent : undefined,
     });
   };
 
@@ -320,6 +378,20 @@ export function ClassroomBoard({
               <Sparkles className="h-3.5 w-3.5 text-[#1F4A3C]" />
               좌측에서 조건 설정 후 [공정 배정 실행]을 눌러주세요
             </span>
+          )}
+          {candidates.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => setShowCompareTable((v) => !v)}
+              className={`ml-1 inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                showCompareTable
+                  ? 'border-[#1F4A3C] bg-[#EBF3EF] text-[#16352B]'
+                  : 'border-[#DDD8CE] bg-white text-[#4E5E57] hover:bg-[#F7F5F0]'
+              }`}
+            >
+              <Columns3 className="h-3.5 w-3.5" />
+              <span>비교표</span>
+            </button>
           )}
         </div>
 
@@ -405,6 +477,54 @@ export function ClassroomBoard({
           </div>
         </div>
       </div>
+
+      {/* Side-by-Side Candidate Comparison Matrix */}
+      {showCompareTable && (
+        <CandidateComparisonPanel
+          metrics={comparisonMetrics}
+          activePlanId={activePlanId}
+          onSelectPlan={(pid) => {
+            onSelectPlan(pid);
+            setSelectedSeatId(null);
+          }}
+        />
+      )}
+
+      {/* Conversational Minimal Perturbation Refinement Bar */}
+      {hasAssignments && (
+        <div className="no-print rounded-xl border border-[#DEDAD0] bg-white px-4 py-3 shadow-xs space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <MessageSquarePlus className="h-4 w-4 shrink-0 text-[#1F4A3C]" />
+            <input
+              type="text"
+              value={refineText}
+              onChange={(e) => setRefineText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleRefineSubmit();
+              }}
+              aria-label="대화형 최소 이동 미세조정 요청"
+              placeholder='최소 이동 미세조정: 예) "5번 1행 고정", "8번 창가 배치", "3번과 14번 분리" (나머지 자리 최대한 유지)'
+              className="flex-1 min-w-[240px] rounded-lg border border-[#D8D3C8] bg-[#FCFBF8] px-3 py-1.5 text-xs text-[#18221E] focus:border-[#1F4A3C] focus:bg-white"
+            />
+            <button
+              type="button"
+              disabled={isRefining || !refineText.trim()}
+              onClick={() => void handleRefineSubmit()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1F4A3C] px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-[#15352B] disabled:opacity-45"
+            >
+              {isRefining ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Wand2 className="h-3.5 w-3.5" />
+              )}
+              <span>최소 이동 재조정</span>
+            </button>
+          </div>
+          {lastPerturbationNotice && (
+            <p className="text-[11px] font-semibold text-emerald-800">{lastPerturbationNotice}</p>
+          )}
+        </div>
+      )}
 
       {/* Conflict Diagnosis Alert (when infeasible) */}
       {conflicts.length > 0 && (
@@ -553,10 +673,40 @@ export function ClassroomBoard({
               </div>
             )}
             {selectedSeatId && !editSeatsMode && (
-              <span className="no-print inline-flex items-center gap-1.5 rounded-full bg-[#1F4A3C] px-3 py-1 text-xs font-semibold text-white">
-                <ArrowLeftRight className="h-3.5 w-3.5" />
-                교환할 대상 좌석을 클릭하세요
-              </span>
+              <div className="no-print flex flex-wrap items-center gap-1.5 rounded-xl border border-[#1F4A3C]/40 bg-[#EBF3EF] px-3 py-1.5 text-xs">
+                <ArrowLeftRight className="h-3.5 w-3.5 text-[#1F4A3C]" />
+                <span className="font-bold text-[#14201C]">
+                  {selectedSeatId} 선택됨
+                  {smartSwapInfo ? ` · 안전 교환 ${smartSwapInfo.safeSeatIds.size}석` : ''}
+                </span>
+                {typeof activeAssignments[selectedSeatId] === 'number' && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleSeatLock(selectedSeatId)}
+                    className="inline-flex items-center gap-1 rounded-md border border-amber-400 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                  >
+                    {selectedSeatId in lockedSeats ? (
+                      <>
+                        <Unlock className="h-3 w-3" />
+                        <span>잠금 해제</span>
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="h-3 w-3" />
+                        <span>이 좌석 잠금</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedSeatId(null)}
+                  aria-label="좌석 선택 취소"
+                  className="rounded p-0.5 text-[#4E5E57] hover:bg-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -687,7 +837,13 @@ export function ClassroomBoard({
                     const isLocked = seat.seatId in lockedSeats;
                     const isSelected = selectedSeatId === seat.seatId;
                     const isDragOver = dragOverSeatId === seat.seatId;
+                    const isSmartSafe = Boolean(smartSwapInfo?.safeSeatIds.has(seat.seatId));
+                    const smartUnsafeReason = smartSwapInfo?.unsafeReasons[seat.seatId];
                     const isPinned = typeof anonId === 'number' && pinnedStudents.has(anonId);
+                    const roleBadgeText =
+                      includeRolesOnExport && typeof anonId === 'number'
+                        ? roleLabelsByStudent[anonId]
+                        : undefined;
                     const useGroupTint =
                       !seat.disabled &&
                       (displayMode === 'GROUP_COLOR' ||
@@ -768,8 +924,16 @@ export function ClassroomBoard({
                             ? `${anonId}번 ${showName ? studentEntry?.name : ''}`
                             : '미배정'
                         }${isLocked ? ' (좌석 잠금됨)' : ''}`}
+                        title={smartUnsafeReason ? `교환 시 위반: ${smartUnsafeReason}` : undefined}
+                        data-safe-swap={isSmartSafe ? 'true' : undefined}
                         className={`group relative flex h-20 select-none flex-col items-center justify-center rounded-xl border px-2 py-1.5 text-center transition ${baseColor} ${
                           isSelected ? 'ring-2 ring-[#1F4A3C] border-[#1F4A3C] scale-[1.02]' : ''
+                        } ${
+                          isSmartSafe
+                            ? 'ring-2 ring-emerald-500/80 border-emerald-500 bg-emerald-50/50'
+                            : smartUnsafeReason && !isSelected
+                              ? 'opacity-60 border-red-300'
+                              : ''
                         } ${
                           isDragOver ? 'ring-2 ring-emerald-500 scale-[1.03] shadow-md' : ''
                         } ${
@@ -839,6 +1003,11 @@ export function ClassroomBoard({
                                 {anonId}번
                               </span>
                             )}
+                            {roleBadgeText && (
+                              <span className="mt-0.5 max-w-full truncate rounded bg-[#EBF3EF] px-1 text-[9px] font-bold text-[#1F4A3C]">
+                                {roleBadgeText}
+                              </span>
+                            )}
                           </div>
                         ) : (
                           <span className="mt-1 text-xs font-medium text-[#98A49E]">대기</span>
@@ -892,6 +1061,45 @@ export function ClassroomBoard({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Export Theme selector */}
+          <div
+            className="inline-flex items-center gap-0.5 rounded-lg border border-[#D8D3C8] bg-[#FAF9F5] p-0.5 text-[11px] font-semibold"
+            role="group"
+            aria-label="출력 디자인 테마"
+          >
+            <Palette className="mx-1 h-3 w-3 text-[#63736C]" />
+            {(
+              [
+                { id: 'CLASSIC', label: '클래식' },
+                { id: 'PASTEL', label: '파스텔' },
+                { id: 'MONO', label: '흑백절약' },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setExportTheme(t.id)}
+                className={`rounded-md px-1.5 py-1 transition ${
+                  exportTheme === t.id ? 'bg-white text-[#18221E] shadow-xs' : 'text-[#63736C]'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {hasAnyRoleLabels && (
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#D8D3C8] bg-[#FAF9F5] px-2.5 py-1.5 text-[11px] font-semibold text-[#2A3933]">
+              <input
+                type="checkbox"
+                checked={includeRolesOnExport}
+                onChange={(e) => setIncludeRolesOnExport(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#1F4A3C]"
+              />
+              <span>역할 동시 표기</span>
+            </label>
+          )}
+
           {/* A4 orientation toggle for HWPX */}
           <div
             className="inline-flex rounded-lg border border-[#D8D3C8] bg-[#FAF9F5] p-0.5 text-[11px] font-semibold"

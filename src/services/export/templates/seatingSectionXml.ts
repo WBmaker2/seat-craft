@@ -18,6 +18,7 @@ export interface SeatingSectionOptions {
   orientation: PageOrientation;
   showNames: boolean;
   subtitle?: string;
+  roleLabelsByStudent?: Record<number, string>;
 }
 
 interface GridColumnSlot {
@@ -113,9 +114,19 @@ function buildPerspectiveBodyXml(params: {
   isLandscape: boolean;
   showNames: boolean;
   tableIdBase: number;
+  roleLabelsByStudent?: Record<number, string>;
 }): { bodyBlocks: string; totalTableWidth: number } {
-  const { layout, assignments, roster, perspective, contentWidth, isLandscape, showNames, tableIdBase } =
-    params;
+  const {
+    layout,
+    assignments,
+    roster,
+    perspective,
+    contentWidth,
+    isLandscape,
+    showNames,
+    tableIdBase,
+    roleLabelsByStudent,
+  } = params;
 
   const { rowOrder, colSlots } = buildVisualGridOrder(layout, perspective);
   const seatLookup = new Map<string, SeatCell>(
@@ -203,11 +214,18 @@ ${buildCellXml({
           }
 
           const label = formatStudentLocalLabel(anonId, roster, showNames);
+          const rawNameLen = roster[anonId]?.name?.trim().length ?? 0;
           const lines: Array<{ text: string; charPrId: number }> = [];
           if ((layout.mode === 'GROUPS' || layout.mode === 'CUSTOM') && seat.groupId?.startsWith('G')) {
             lines.push({ text: `${seat.groupId.replace('G', '')}모둠`, charPrId: 4 });
           }
-          lines.push({ text: label, charPrId: 3 });
+          // Auto-shrink font for 4+ character names or wide 8+ col grids
+          const nameCharPrId = rawNameLen >= 4 || layout.cols >= 9 ? 6 : 3;
+          lines.push({ text: label, charPrId: nameCharPrId });
+          const roleLabel = roleLabelsByStudent?.[anonId];
+          if (roleLabel) {
+            lines.push({ text: `[${roleLabel}]`, charPrId: 7 });
+          }
 
           return buildCellXml({
             colAddr: cIdx,
@@ -245,7 +263,16 @@ ${gridRowsXml}
 }
 
 export function buildSeatingSectionXml(options: SeatingSectionOptions): string {
-  const { layout, assignments, roster, perspective, orientation, showNames, subtitle } = options;
+  const {
+    layout,
+    assignments,
+    roster,
+    perspective,
+    orientation,
+    showNames,
+    subtitle,
+    roleLabelsByStudent,
+  } = options;
 
   // A4 dimensions in HWPUNIT (1 mm ≈ 283.465 HWPUNIT)
   const isLandscape = orientation === 'LANDSCAPE';
@@ -274,6 +301,7 @@ export function buildSeatingSectionXml(options: SeatingSectionOptions): string {
     isLandscape,
     showNames,
     tableIdBase: 100,
+    roleLabelsByStudent,
   });
 
   let secondPageXml = '';
@@ -287,6 +315,7 @@ export function buildSeatingSectionXml(options: SeatingSectionOptions): string {
       isLandscape,
       showNames,
       tableIdBase: 200,
+      roleLabelsByStudent,
     });
     const secondMeta = '교사 시점 (교탁 기준 · 좌우·상하 반전) · SeatCraft';
     secondPageXml = `
