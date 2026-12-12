@@ -2,6 +2,7 @@ import type {
   AnonBalanceTagMap,
   ClassroomLayout,
   ConflictDiagnosis,
+  LockedSeatMap,
   PreviousAssignmentRecord,
   SeatCell,
   SeatingCandidate,
@@ -15,6 +16,7 @@ import {
   isPairViolatingSeparation,
   verifySeating,
 } from './constraintVerifier';
+import { buildFrontPriorityMap } from './fairnessAnalytics';
 
 export interface LocalSolveResult {
   feasible: boolean;
@@ -177,9 +179,39 @@ function solveSingleAttempt(
   hardRules: CompiledHardRules,
   rand: () => number,
   maxSteps: number,
+  lockedSeats: LockedSeatMap = {},
 ): Record<string, number> | null {
-  // Order students by MRV (most constrained first: PIN_ROWS + PAIR_TOGETHER + SEPARATE_PAIR)
-  const orderedStudents = [...studentIds].sort((a, b) => {
+  const activeSeatById = new Map(activeSeats.map((s) => [s.seatId, s]));
+  const assignedSeatByStudent = new Map<number, SeatCell>();
+  const assignedStudentBySeat = new Map<string, number>();
+
+  // Pre-assign locked seats
+  const lockedStudents = new Set<number>();
+  for (const [seatId, anonId] of Object.entries(lockedSeats)) {
+    if (!studentIds.includes(anonId)) continue;
+    const seat = activeSeatById.get(seatId);
+    if (!seat) return null;
+    if (
+      !isPlacementHardValid(
+        anonId,
+        seat,
+        assignedSeatByStudent,
+        assignedStudentBySeat,
+        layout,
+        hardRules,
+      )
+    ) {
+      return null;
+    }
+    assignedSeatByStudent.set(anonId, seat);
+    assignedStudentBySeat.set(seat.seatId, anonId);
+    lockedStudents.add(anonId);
+  }
+
+  const remainingStudents = studentIds.filter((id) => !lockedStudents.has(id));
+
+  // Order remaining students by MRV (most constrained first: PIN_ROWS + PAIR_TOGETHER + SEPARATE_PAIR)
+  const orderedStudents = [...remainingStudents].sort((a, b) => {
     const score = (id: number) => {
       let s = 0;
       const rows = hardRules.allowedRows.get(id);
@@ -194,7 +226,7 @@ function solveSingleAttempt(
 
   // Keep PAIR_TOGETHER partners adjacent in placement order for instant pruning
   const finalOrder: number[] = [];
-  const added = new Set<number>();
+  const added = new Set<number>(lockedStudents);
   for (const id of orderedStudents) {
     if (added.has(id)) continue;
     finalOrder.push(id);
@@ -208,8 +240,6 @@ function solveSingleAttempt(
     }
   }
 
-  const assignedSeatByStudent = new Map<number, SeatCell>();
-  const assignedStudentBySeat = new Map<string, number>();
   let steps = 0;
 
   function backtrack(idx: number): boolean {
@@ -274,8 +304,31 @@ function solveSingleAttempt(
   return result;
 }
 
+function computeFairnessRotationBonus(
+  layout: ClassroomLayout,
+  assignments: Record<string, number>,
+  frontPriorityMap: Record<number, number>,
+): number {
+  const keys = Object.keys(frontPriorityMap);
+  if (keys.length === 0 || layout.rows <= 1) return 0;
+
+  const seatById = new Map(layout.seats.map((s) => [s.seatId, s]));
+  let bonus = 0;
+  for (const [seatId, anonId] of Object.entries(assignments)) {
+    const priority = frontPriorityMap[anonId];
+    if (!priority) continue;
+    const seat = seatById.get(seatId);
+    if (!seat) continue;
+    // normFront: +1 at row 1 (front), -1 at last row (back)
+    const normRow = (seat.row - 1) / Math.max(1, layout.rows - 1);
+    const frontness = 1 - 2 * normRow;
+    bonus += priority * frontness * 3;
+  }
+  return bonus;
+}
+
 /**
- * Improves soft constraints & HARD BALANCE_GROUP (which is a global group-level constraint)
+ * Improves soft constraints, HARD BALANCE_GROUP, and optional multi-month row rotation fairness
  * via fast 2-opt random swaps while preserving 0 violations on all local hard rules.
  */
 function optimizeAssignment(
@@ -286,21 +339,35 @@ function optimizeAssignment(
   anonTags: AnonBalanceTagMap,
   rand: () => number,
   iterations = 180,
+  lockedSeats: LockedSeatMap = {},
+  frontPriorityMap: Record<number, number> = {},
 ): Record<string, number> {
   let best = { ...initial };
   let bestVer = verifySeating(layout, best, constraints, previousHistory, anonTags);
+  const hasFairnessRotation = Object.keys(frontPriorityMap).length > 0;
 
-  if (bestVer.hardViolations.length === 0 && bestVer.softViolations.length === 0) {
+  if (
+    bestVer.hardViolations.length === 0 &&
+    bestVer.softViolations.length === 0 &&
+    !hasFairnessRotation
+  ) {
     return best;
   }
 
-  const occupiedSeatIds = Object.keys(best);
+  const lockedSeatIds = new Set(Object.keys(lockedSeats));
+  const occupiedSeatIds = Object.keys(best).filter((seatId) => !lockedSeatIds.has(seatId));
   if (occupiedSeatIds.length < 2) return best;
 
-  const scoreOf = (v: ReturnType<typeof verifySeating>) =>
-    -v.hardViolations.length * 10000 + v.softScore * 10 - v.softViolations.length * 15;
+  const scoreOf = (
+    v: ReturnType<typeof verifySeating>,
+    assignmentMap: Record<string, number>,
+  ) =>
+    -v.hardViolations.length * 10000 +
+    v.softScore * 10 -
+    v.softViolations.length * 15 +
+    (hasFairnessRotation ? computeFairnessRotationBonus(layout, assignmentMap, frontPriorityMap) : 0);
 
-  let bestScore = scoreOf(bestVer);
+  let bestScore = scoreOf(bestVer, best);
 
   for (let it = 0; it < iterations; it++) {
     const i = Math.floor(rand() * occupiedSeatIds.length);
@@ -311,13 +378,17 @@ function optimizeAssignment(
     const s2 = occupiedSeatIds[j];
     const trial = { ...best, [s1]: best[s2], [s2]: best[s1] };
     const trialVer = verifySeating(layout, trial, constraints, previousHistory, anonTags);
-    const trialScore = scoreOf(trialVer);
+    const trialScore = scoreOf(trialVer, trial);
 
     if (trialScore > bestScore) {
       best = trial;
       bestVer = trialVer;
       bestScore = trialScore;
-      if (bestVer.hardViolations.length === 0 && bestVer.softViolations.length === 0) {
+      if (
+        bestVer.hardViolations.length === 0 &&
+        bestVer.softViolations.length === 0 &&
+        !hasFairnessRotation
+      ) {
         break;
       }
     }
@@ -363,25 +434,39 @@ export function solveSeatingLocally(
   previousHistory: PreviousAssignmentRecord[] = [],
   anonTags: AnonBalanceTagMap = {},
   baseSeed = Date.now(),
+  lockedSeats: LockedSeatMap = {},
+  fairnessRotationEnabled = false,
 ): LocalSolveResult {
-  const preConflicts = diagnoseConflicts(layout, studentIds, constraints);
+  const preConflicts = diagnoseConflicts(layout, studentIds, constraints, lockedSeats);
   if (preConflicts.length > 0) {
     return { feasible: false, candidates: [], conflicts: preConflicts };
   }
 
   const activeSeats = getActiveSeats(layout);
   const hardRules = compileHardRules(layout, constraints, previousHistory);
+  const frontPriorityMap = fairnessRotationEnabled
+    ? buildFrontPriorityMap(previousHistory, studentIds)
+    : {};
 
   const validPlans: Array<{
     assignments: Record<string, number>;
     verification: ReturnType<typeof verifySeating>;
+    rotationBonus: number;
   }> = [];
   const seenSignatures = new Set<string>();
 
   const maxRestarts = 48;
   for (let attempt = 0; attempt < maxRestarts && validPlans.length < 9; attempt++) {
     const rand = mulberry32(baseSeed + attempt * 7919 + 13);
-    const raw = solveSingleAttempt(layout, activeSeats, studentIds, hardRules, rand, 12000);
+    const raw = solveSingleAttempt(
+      layout,
+      activeSeats,
+      studentIds,
+      hardRules,
+      rand,
+      12000,
+      lockedSeats,
+    );
     if (!raw) continue;
 
     const optimized = optimizeAssignment(
@@ -391,7 +476,9 @@ export function solveSeatingLocally(
       previousHistory,
       anonTags,
       rand,
-      160,
+      fairnessRotationEnabled ? 240 : 160,
+      lockedSeats,
+      frontPriorityMap,
     );
     const verification = verifySeating(layout, optimized, constraints, previousHistory, anonTags);
 
@@ -399,13 +486,25 @@ export function solveSeatingLocally(
       const sig = assignmentSignature(optimized);
       if (!seenSignatures.has(sig)) {
         seenSignatures.add(sig);
-        validPlans.push({ assignments: optimized, verification });
+        validPlans.push({
+          assignments: optimized,
+          verification,
+          rotationBonus: fairnessRotationEnabled
+            ? computeFairnessRotationBonus(layout, optimized, frontPriorityMap)
+            : 0,
+        });
       }
     }
   }
 
   if (validPlans.length === 0) {
     const hardList = constraints.filter((c) => c.enabled && c.priority === 'HARD');
+    const relaxCandidates = hardList.filter(
+      (c) => c.type === 'NO_REPEAT_PARTNER' || c.type === 'SEPARATE_PAIR',
+    );
+    const targetRelaxIds =
+      relaxCandidates.length > 0 ? [relaxCandidates[relaxCandidates.length - 1].id] : hardList.slice(-1).map((c) => c.id);
+
     return {
       feasible: false,
       candidates: [],
@@ -416,13 +515,26 @@ export function solveSeatingLocally(
             '현재 설정된 모든 필수(HARD) 제약조건을 동시에 만족하는 배치를 찾지 못했습니다. 분리 조건 또는 이전 짝꿍 제외 조건이 과도하게 겹쳤을 수 있습니다.',
           suggestion:
             '일부 분리 조건이나 이전 짝꿍 중복 금지 조건의 우선순위를 [선호(SOFT)]로 낮추어 다시 실행해 보세요.',
+          recommendedAction:
+            targetRelaxIds.length > 0
+              ? {
+                  type: 'RELAX_TO_SOFT',
+                  constraintIds: targetRelaxIds,
+                  label: '충돌 가능 제약 1건 SOFT 완화 후 재탐색',
+                }
+              : undefined,
         },
       ],
     };
   }
 
-  // Sort by highest softScore, then pick up to 3 most diverse solutions
-  validPlans.sort((a, b) => b.verification.softScore - a.verification.softScore);
+  // Sort by highest softScore + rotationBonus, then pick up to 3 most diverse solutions
+  validPlans.sort(
+    (a, b) =>
+      b.verification.softScore +
+      b.rotationBonus -
+      (a.verification.softScore + a.rotationBonus),
+  );
 
   const selected: typeof validPlans = [validPlans[0]];
   for (let k = 1; k < 3; k++) {

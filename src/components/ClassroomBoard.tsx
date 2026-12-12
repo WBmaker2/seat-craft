@@ -1,8 +1,9 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
   ArrowLeftRight,
   BookmarkCheck,
+  BookOpen,
   CheckCircle2,
   Code2,
   Download,
@@ -11,17 +12,29 @@ import {
   FlipVertical2,
   Image as ImageIcon,
   Info,
+  Lock,
+  Paintbrush,
   Pin,
+  Presentation,
   Printer,
+  Redo2,
   Sparkles,
   SquareDashed,
+  Undo2,
+  Unlock,
+  Wand2,
 } from 'lucide-react';
 import type {
   ClassroomLayout,
   ConflictDiagnosis,
+  ConflictResolutionAction,
+  CustomEditTool,
   DisplayMode,
+  GroupBalanceStat,
   LocalRosterMap,
+  LockedSeatMap,
   PageOrientation,
+  PerspectiveExportMode,
   PerspectiveMode,
   PipelineSolveOutput,
   SeatCell,
@@ -32,17 +45,22 @@ import type {
 import { buildVisualGridOrder } from '../services/export/templates/seatingSectionXml';
 import { downloadSeatingHwpx } from '../services/export/seatingHwpxBuilder';
 import { exportSeatingPng } from '../services/export/canvasPngExporter';
+import { GroupBalanceSummary } from './GroupBalanceSummary';
 
 interface ClassroomBoardProps {
   layout: ClassroomLayout;
   roster: LocalRosterMap;
   constraints: SeatingConstraint[];
+  lockedSeats: LockedSeatMap;
+  groupBalanceStats: GroupBalanceStat[];
   candidates: SeatingCandidate[];
   activePlanId: 'A' | 'B' | 'C';
   onSelectPlan: (planId: 'A' | 'B' | 'C') => void;
   activeAssignments: Record<string, number>;
   verification: VerificationResult | null;
   conflicts: ConflictDiagnosis[];
+  isSolving: boolean;
+  onApplyConflictResolution: (action: ConflictResolutionAction) => void;
   engineUsed: PipelineSolveOutput['engineUsed'] | null;
   codeExecutionLog?: string;
   solveNotice?: string;
@@ -52,7 +70,16 @@ interface ClassroomBoardProps {
   onChangeDisplayMode: (mode: DisplayMode) => void;
   editSeatsMode: boolean;
   onToggleSeatDisabled: (seatId: string) => void;
+  onToggleAisleAfterCol: (afterCol: number) => void;
+  onPaintSeatGroup: (seatId: string, groupId: string | undefined) => void;
+  onToggleSeatLock: (seatId: string) => void;
+  onClearLockedSeats: () => void;
   onSwapSeats: (seatIdA: string, seatIdB: string) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndoSwap: () => void;
+  onRedoSwap: () => void;
+  onOpenRevealModal: () => void;
   onConfirmHistory: (monthLabel?: string) => void;
 }
 
@@ -77,12 +104,16 @@ export function ClassroomBoard({
   layout,
   roster,
   constraints,
+  lockedSeats,
+  groupBalanceStats,
   candidates,
   activePlanId,
   onSelectPlan,
   activeAssignments,
   verification,
   conflicts,
+  isSolving,
+  onApplyConflictResolution,
   engineUsed,
   codeExecutionLog,
   solveNotice,
@@ -92,7 +123,16 @@ export function ClassroomBoard({
   onChangeDisplayMode,
   editSeatsMode,
   onToggleSeatDisabled,
+  onToggleAisleAfterCol,
+  onPaintSeatGroup,
+  onToggleSeatLock,
+  onClearLockedSeats,
   onSwapSeats,
+  canUndo,
+  canRedo,
+  onUndoSwap,
+  onRedoSwap,
+  onOpenRevealModal,
   onConfirmHistory,
 }: ClassroomBoardProps) {
   const [draggedSeatId, setDraggedSeatId] = useState<string | null>(null);
@@ -100,7 +140,29 @@ export function ClassroomBoard({
   const [selectedSeatId, setSelectedSeatId] = useState<string | null>(null);
   const [orientation, setOrientation] = useState<PageOrientation>('LANDSCAPE');
   const [showCodeLog, setShowCodeLog] = useState(false);
-  const [exportingHwpx, setExportingHwpx] = useState(false);
+  const [exportingHwpx, setExportingHwpx] = useState<PerspectiveExportMode | null>(null);
+  const [customTool, setCustomTool] = useState<CustomEditTool>('DISABLE');
+  const [brushGroupId, setBrushGroupId] = useState<string>('G1');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        if (e.shiftKey) {
+          if (canRedo) {
+            e.preventDefault();
+            onRedoSwap();
+          }
+        } else if (canUndo) {
+          e.preventDefault();
+          onUndoSwap();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canRedo, canUndo, onRedoSwap, onUndoSwap]);
 
   const { rowOrder, colSlots } = useMemo(
     () => buildVisualGridOrder(layout, perspective),
@@ -138,7 +200,13 @@ export function ClassroomBoard({
 
   const handleSeatClick = (seat: SeatCell) => {
     if (editSeatsMode) {
-      onToggleSeatDisabled(seat.seatId);
+      if (customTool === 'GROUP') {
+        if (!seat.disabled) {
+          onPaintSeatGroup(seat.seatId, brushGroupId || undefined);
+        }
+      } else {
+        onToggleSeatDisabled(seat.seatId);
+      }
       setSelectedSeatId(null);
       return;
     }
@@ -154,20 +222,20 @@ export function ClassroomBoard({
     }
   };
 
-  const handleHwpxDownload = async () => {
+  const handleHwpxDownload = async (mode: PerspectiveExportMode) => {
     if (!hasAssignments) return;
-    setExportingHwpx(true);
+    setExportingHwpx(mode);
     try {
       await downloadSeatingHwpx({
         layout,
         assignments: activeAssignments,
         roster,
-        perspective,
+        perspective: mode,
         orientation,
         showNames: displayMode !== 'ANON_ONLY',
       });
     } finally {
-      setExportingHwpx(false);
+      setExportingHwpx(null);
     }
   };
 
@@ -255,8 +323,45 @@ export function ClassroomBoard({
           )}
         </div>
 
-        {/* Perspective & Display toggles */}
+        {/* Perspective, Undo/Redo, Reveal & Display toggles */}
         <div className="flex flex-wrap items-center gap-2">
+          {/* Undo / Redo */}
+          {hasAssignments && (
+            <div className="inline-flex items-center rounded-lg border border-[#D8D3C8] bg-[#FAF9F5] p-0.5">
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={onUndoSwap}
+                title="자리 교환 실행 취소 (⌘Z / Ctrl+Z)"
+                aria-label="실행 취소"
+                className="rounded-md p-1.5 text-[#2A3933] transition hover:bg-white disabled:opacity-35"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={onRedoSwap}
+                title="자리 교환 다시 실행 (⇧⌘Z / Ctrl+Shift+Z)"
+                aria-label="다시 실행"
+                className="rounded-md p-1.5 text-[#2A3933] transition hover:bg-white disabled:opacity-35"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Classroom TV Reveal Mode CTA */}
+          <button
+            type="button"
+            disabled={!hasAssignments}
+            onClick={onOpenRevealModal}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F4A3C] bg-[#1F4A3C] px-2.5 py-1.5 text-xs font-bold text-white shadow-xs transition hover:bg-[#15352B] disabled:opacity-40"
+          >
+            <Presentation className="h-3.5 w-3.5" />
+            <span>교실 발표 모드</span>
+          </button>
+
           <button
             type="button"
             onClick={() =>
@@ -312,13 +417,28 @@ export function ClassroomBoard({
             {conflicts.map((conf, i) => (
               <li
                 key={i}
-                className="rounded-lg border border-red-200 bg-white/90 p-3 text-xs space-y-1"
+                className="rounded-lg border border-red-200 bg-white/90 p-3 text-xs space-y-2"
               >
-                <p className="font-bold text-red-900">{conf.reason}</p>
-                <p className="text-[#3C4B44]">
-                  <span className="font-semibold text-emerald-800">완화 제안: </span>
-                  {conf.suggestion}
-                </p>
+                <div className="space-y-1">
+                  <p className="font-bold text-red-900">{conf.reason}</p>
+                  <p className="text-[#3C4B44]">
+                    <span className="font-semibold text-emerald-800">완화 제안: </span>
+                    {conf.suggestion}
+                  </p>
+                </div>
+                {conf.recommendedAction && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={isSolving}
+                      onClick={() => onApplyConflictResolution(conf.recommendedAction!)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#1F4A3C] px-3 py-1.5 text-[11px] font-bold text-white shadow-xs transition hover:bg-[#15352B] disabled:opacity-45"
+                    >
+                      <Wand2 className="h-3.5 w-3.5" />
+                      <span>{conf.recommendedAction.label}</span>
+                    </button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -410,19 +530,114 @@ export function ClassroomBoard({
             </h2>
             <p className="text-xs text-[#63736C]">
               {editSeatsMode
-                ? '빈자리 편집 모드: 책상을 클릭해 빈자리(비활성화)로 전환할 수 있습니다.'
+                ? customTool === 'GROUP'
+                  ? `모둠 브러시(${brushGroupId.replace('G', '')}모둠): 좌석을 클릭해 모둠을 자유롭게 묶어 주세요.`
+                  : '빈자리 편집 모드: 책상을 클릭해 빈자리로 전환하거나 아래 통로 버튼을 클릭하세요.'
                 : hasAssignments
                   ? '학생 카드를 드래그하거나 두 자리를 차례로 클릭해 수동 교환하세요 (실시간 제약 자동 검산).'
-                  : '배치 형태를 확인하고 빈자리를 클릭해 조정할 수 있습니다.'}
+                  : '배치 형태를 확인하고 빈자리·통로·모둠을 자유롭게 조정할 수 있습니다.'}
             </p>
           </div>
-          {selectedSeatId && !editSeatsMode && (
-            <span className="no-print inline-flex items-center gap-1.5 rounded-full bg-[#1F4A3C] px-3 py-1 text-xs font-semibold text-white">
-              <ArrowLeftRight className="h-3.5 w-3.5" />
-              교환할 대상 좌석을 클릭하세요
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {Object.keys(lockedSeats).length > 0 && (
+              <div className="no-print inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900">
+                <Lock className="h-3.5 w-3.5 text-amber-700" />
+                <span className="tabular-nums">잠금 좌석 {Object.keys(lockedSeats).length}개</span>
+                <button
+                  type="button"
+                  onClick={onClearLockedSeats}
+                  className="ml-1 rounded px-1.5 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-200/70"
+                >
+                  전체 해제
+                </button>
+              </div>
+            )}
+            {selectedSeatId && !editSeatsMode && (
+              <span className="no-print inline-flex items-center gap-1.5 rounded-full bg-[#1F4A3C] px-3 py-1 text-xs font-semibold text-white">
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                교환할 대상 좌석을 클릭하세요
+              </span>
+            )}
+          </div>
         </div>
+
+        {/* Custom Layout Edit Toolbar (Empty seat / Group brush / Aisle toggles) */}
+        {editSeatsMode && (
+          <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/70 px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-amber-300 bg-white p-0.5 font-bold">
+                <button
+                  type="button"
+                  onClick={() => setCustomTool('DISABLE')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+                    customTool === 'DISABLE'
+                      ? 'bg-amber-600 text-white'
+                      : 'text-[#4E5E57] hover:text-[#18221E]'
+                  }`}
+                >
+                  <SquareDashed className="h-3.5 w-3.5" />
+                  <span>빈자리 토글</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomTool('GROUP')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+                    customTool === 'GROUP'
+                      ? 'bg-[#1F4A3C] text-white'
+                      : 'text-[#4E5E57] hover:text-[#18221E]'
+                  }`}
+                >
+                  <Paintbrush className="h-3.5 w-3.5" />
+                  <span>모둠 브러시</span>
+                </button>
+              </div>
+
+              {customTool === 'GROUP' && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {(['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7', 'G8'] as const).map((gid) => (
+                    <button
+                      key={gid}
+                      type="button"
+                      onClick={() => setBrushGroupId(gid)}
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-bold transition ${
+                        brushGroupId === gid
+                          ? 'border-[#1F4A3C] bg-[#1F4A3C] text-white'
+                          : 'border-[#D4CFC3] bg-white text-[#2A3933] hover:bg-[#EFECE4]'
+                      }`}
+                    >
+                      {gid.replace('G', '')}모둠
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Aisle Toggle Buttons */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-amber-950">통로 위치:</span>
+              {Array.from({ length: Math.max(0, layout.cols - 1) }, (_, idx) => idx + 1).map(
+                (colNum) => {
+                  const active = layout.aisleAfterCols.includes(colNum);
+                  return (
+                    <button
+                      key={colNum}
+                      type="button"
+                      onClick={() => onToggleAisleAfterCol(colNum)}
+                      aria-pressed={active}
+                      className={`tabular-nums rounded-md border px-2 py-0.5 text-[11px] font-bold transition ${
+                        active
+                          ? 'border-[#1F4A3C] bg-[#1F4A3C] text-white'
+                          : 'border-amber-300 bg-white text-amber-950 hover:bg-amber-100'
+                      }`}
+                    >
+                      {colNum}|{colNum + 1}열
+                    </button>
+                  );
+                },
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Chalkboard Top (Student Perspective) */}
         {perspective === 'STUDENT' && chalkboardBanner}
@@ -469,12 +684,15 @@ export function ClassroomBoard({
                       displayMode !== 'ANON_ONLY' && Boolean(studentEntry?.name?.trim());
                     const isHardError = hardViolatedSeatIds.has(seat.seatId);
                     const isSoftWarn = !isHardError && softViolatedSeatIds.has(seat.seatId);
+                    const isLocked = seat.seatId in lockedSeats;
                     const isSelected = selectedSeatId === seat.seatId;
                     const isDragOver = dragOverSeatId === seat.seatId;
                     const isPinned = typeof anonId === 'number' && pinnedStudents.has(anonId);
                     const useGroupTint =
                       !seat.disabled &&
-                      (displayMode === 'GROUP_COLOR' || layout.mode === 'GROUPS');
+                      (displayMode === 'GROUP_COLOR' ||
+                        layout.mode === 'GROUPS' ||
+                        (layout.mode === 'CUSTOM' && Boolean(seat.groupId?.startsWith('G'))));
 
                     if (seat.disabled) {
                       return (
@@ -498,18 +716,20 @@ export function ClassroomBoard({
 
                     const baseColor = isHardError
                       ? 'border-red-500 bg-red-50 text-red-950 ring-2 ring-red-400/50'
-                      : isSoftWarn
-                        ? 'border-amber-400 bg-amber-50/60 text-[#18221E]'
-                        : useGroupTint
-                          ? groupStyleClass(seat.groupId)
-                          : 'border-[#D4CFC3] bg-[#FCFBF8] text-[#18221E] hover:border-[#9AA8A1]';
+                      : isLocked
+                        ? 'border-amber-500 bg-amber-50/70 text-[#18221E] ring-1 ring-amber-400/60'
+                        : isSoftWarn
+                          ? 'border-amber-400 bg-amber-50/60 text-[#18221E]'
+                          : useGroupTint
+                            ? groupStyleClass(seat.groupId)
+                            : 'border-[#D4CFC3] bg-[#FCFBF8] text-[#18221E] hover:border-[#9AA8A1]';
 
                     return (
                       <div
                         key={seat.seatId}
                         role="button"
                         tabIndex={0}
-                        draggable={!editSeatsMode && hasAssignments}
+                        draggable={!editSeatsMode && hasAssignments && !isLocked}
                         onClick={() => handleSeatClick(seat)}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
@@ -518,11 +738,12 @@ export function ClassroomBoard({
                           }
                         }}
                         onDragStart={() => {
+                          if (isLocked) return;
                           setDraggedSeatId(seat.seatId);
                           setSelectedSeatId(null);
                         }}
                         onDragOver={(e) => {
-                          if (!editSeatsMode && draggedSeatId && draggedSeatId !== seat.seatId) {
+                          if (!editSeatsMode && !isLocked && draggedSeatId && draggedSeatId !== seat.seatId) {
                             e.preventDefault();
                             setDragOverSeatId(seat.seatId);
                           }
@@ -546,33 +767,60 @@ export function ClassroomBoard({
                           typeof anonId === 'number'
                             ? `${anonId}번 ${showName ? studentEntry?.name : ''}`
                             : '미배정'
-                        }`}
-                        className={`relative flex h-20 select-none flex-col items-center justify-center rounded-xl border px-2 py-1.5 text-center transition ${baseColor} ${
+                        }${isLocked ? ' (좌석 잠금됨)' : ''}`}
+                        className={`group relative flex h-20 select-none flex-col items-center justify-center rounded-xl border px-2 py-1.5 text-center transition ${baseColor} ${
                           isSelected ? 'ring-2 ring-[#1F4A3C] border-[#1F4A3C] scale-[1.02]' : ''
                         } ${
                           isDragOver ? 'ring-2 ring-emerald-500 scale-[1.03] shadow-md' : ''
                         } ${
                           editSeatsMode
                             ? 'cursor-pointer hover:border-amber-500 hover:bg-amber-50/40'
-                            : hasAssignments
-                              ? 'cursor-grab active:cursor-grabbing shadow-[0_1px_2px_rgba(24,34,30,0.05)]'
-                              : 'cursor-default'
+                            : isLocked
+                              ? 'cursor-default shadow-[0_1px_2px_rgba(180,83,9,0.12)]'
+                              : hasAssignments
+                                ? 'cursor-grab active:cursor-grabbing shadow-[0_1px_2px_rgba(24,34,30,0.05)]'
+                                : 'cursor-default'
                         }`}
                       >
-                        {/* Top micro badges */}
-                        <div className="absolute top-1.5 inset-x-2 flex items-center justify-between pointer-events-none">
-                          {layout.mode === 'GROUPS' && seat.groupId ? (
-                            <span className="text-[9px] font-bold opacity-70">
+                        {/* Top micro badges + Lock toggle */}
+                        <div className="absolute top-1 inset-x-1.5 flex items-center justify-between">
+                          {(layout.mode === 'GROUPS' || layout.mode === 'CUSTOM') &&
+                          seat.groupId?.startsWith('G') ? (
+                            <span className="text-[9px] font-bold opacity-70 pointer-events-none">
                               {seat.groupId.replace('G', '')}모둠
                             </span>
                           ) : (
-                            <span className="tabular-nums text-[9px] font-medium opacity-45">
+                            <span className="tabular-nums text-[9px] font-medium opacity-45 pointer-events-none">
                               {seat.seatId}
                             </span>
                           )}
-                          {isPinned && (
-                            <Pin className="h-3 w-3 text-sky-700" aria-label="행 고정 학생" />
-                          )}
+                          <div className="flex items-center gap-0.5">
+                            {isPinned && (
+                              <Pin className="h-3 w-3 text-sky-700 pointer-events-none" aria-label="행 고정 학생" />
+                            )}
+                            {!editSeatsMode && typeof anonId === 'number' && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onToggleSeatLock(seat.seatId);
+                                }}
+                                title={isLocked ? '좌석 잠금 해제' : '이 학생을 현재 좌석에 고정 잠금 (재배정 시 유지)'}
+                                aria-label={`${seat.seatId} 좌석 잠금 ${isLocked ? '해제' : '설정'}`}
+                                className={`no-print rounded p-0.5 transition ${
+                                  isLocked
+                                    ? 'bg-amber-200/80 text-amber-900 opacity-100'
+                                    : 'text-[#8A9791] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-[#EAE6DC] hover:text-[#18221E]'
+                                }`}
+                              >
+                                {isLocked ? (
+                                  <Lock className="h-3 w-3" />
+                                ) : (
+                                  <Unlock className="h-3 w-3" />
+                                )}
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {typeof anonId === 'number' ? (
@@ -628,6 +876,9 @@ export function ClassroomBoard({
         {perspective === 'TEACHER' && chalkboardBanner}
       </div>
 
+      {/* Group / Column Balance Analytics Panel */}
+      <GroupBalanceSummary stats={groupBalanceStats} />
+
       {/* Bottom Export & Monthly History Save Bar */}
       <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#DEDAD0] bg-white px-4 py-3 shadow-xs">
         <button
@@ -673,16 +924,31 @@ export function ClassroomBoard({
 
           <button
             type="button"
-            disabled={!hasAssignments || exportingHwpx}
-            onClick={handleHwpxDownload}
+            disabled={!hasAssignments || exportingHwpx !== null}
+            onClick={() => void handleHwpxDownload(perspective)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F4A3C] bg-[#EBF3EF] px-3 py-2 text-xs font-bold text-[#16352B] transition hover:bg-[#DCECE4] disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            {exportingHwpx ? (
+            {exportingHwpx === perspective ? (
               <Download className="h-3.5 w-3.5 animate-bounce" />
             ) : (
               <FileText className="h-3.5 w-3.5" />
             )}
             <span>좌석표 .hwpx</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!hasAssignments || exportingHwpx !== null}
+            onClick={() => void handleHwpxDownload('BOTH')}
+            title="1쪽 학생 시점(게시판용) + 2쪽 교사 시점(교탁용) 2페이지 합본 한글 파일"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F4A3C] bg-[#1F4A3C] px-3 py-2 text-xs font-bold text-white transition hover:bg-[#15352B] disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {exportingHwpx === 'BOTH' ? (
+              <Download className="h-3.5 w-3.5 animate-bounce" />
+            ) : (
+              <BookOpen className="h-3.5 w-3.5" />
+            )}
+            <span>합본 .hwpx (2p)</span>
           </button>
 
           <button

@@ -26,6 +26,7 @@ const PRESET_OPTIONS: Array<{
   { key: 'G4', label: '4인 모둠형', sub: '협동학습 2×2 모둠', mode: 'GROUPS', groupSize: 4 },
   { key: 'G6', label: '6인 모둠형', sub: '프로젝트 2×3 모둠', mode: 'GROUPS', groupSize: 6 },
   { key: 'U', label: 'ㄷ자 토론형', sub: '중앙 개방 토의 배치', mode: 'U_SHAPE' },
+  { key: 'CUSTOM', label: '직접 설계 (CUSTOM)', sub: '통로·모둠·빈자리 자유 편집', mode: 'CUSTOM' },
 ];
 
 export function LayoutEditorPanel({
@@ -139,6 +140,8 @@ export function LayoutEditorPanel({
                   type="button"
                   onClick={() => onChangeMode(opt.mode, opt.groupSize)}
                   className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                    opt.mode === 'CUSTOM' ? 'col-span-2' : ''
+                  } ${
                     isSelected
                       ? 'border-[#1F4A3C] bg-[#1F4A3C] text-white shadow-xs'
                       : 'border-[#DDD8CE] bg-[#FAF9F5] text-[#18221E] hover:border-[#B8B1A3] hover:bg-[#F3F0E8]'
@@ -184,7 +187,7 @@ export function LayoutEditorPanel({
                 onChange={(e) => onChangeGridDimensions(layout.rows, Number(e.target.value))}
                 className="tabular-nums rounded border border-[#D8D3C8] bg-[#FCFBF8] px-1.5 py-0.5 text-xs font-semibold text-[#18221E]"
               >
-                {[2, 4, 6, 8, 10].map((n) => (
+                {[2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
                   <option key={n} value={n}>
                     {n}열
                   </option>
@@ -203,7 +206,7 @@ export function LayoutEditorPanel({
             }`}
           >
             <SquareDashedMousePointer className="h-3.5 w-3.5" />
-            <span>{editSeatsMode ? '빈자리 편집 중' : '빈자리 클릭 토글'}</span>
+            <span>{editSeatsMode ? '레이아웃 편집 중' : '좌석·통로·모둠 편집'}</span>
           </button>
         </div>
 

@@ -11,6 +11,12 @@ export type ConstraintPriority = 'HARD' | 'SOFT';
 
 export type PerspectiveMode = 'STUDENT' | 'TEACHER';
 
+export type PerspectiveExportMode = PerspectiveMode | 'BOTH';
+
+export type RevealMode = 'ALL' | 'BY_ROW' | 'BY_GROUP' | 'MANUAL_FLIP';
+
+export type CustomEditTool = 'DISABLE' | 'GROUP';
+
 export type DisplayMode = 'ANON_ONLY' | 'NAME_AND_ID' | 'GROUP_COLOR';
 
 export type PageOrientation = 'LANDSCAPE' | 'PORTRAIT';
@@ -111,10 +117,19 @@ export interface VerificationResult {
   summary: string;
 }
 
+export interface ConflictResolutionAction {
+  type: 'RELAX_TO_SOFT' | 'UNLOCK_SEATS' | 'EXPAND_PIN_ROWS';
+  label: string;
+  constraintIds?: string[];
+  seatIds?: string[];
+  targetRows?: number[];
+}
+
 export interface ConflictDiagnosis {
   constraintIds: string[];
   reason: string;
   suggestion: string;
+  recommendedAction?: ConflictResolutionAction;
 }
 
 export interface SeatingCandidate {
@@ -151,3 +166,124 @@ export interface PipelineSolveOutput {
   codeExecutionLog?: string;
   notice?: string;
 }
+
+/** Map of seatId -> anonId for seats explicitly locked by the teacher */
+export type LockedSeatMap = Record<string, number>;
+
+export interface GroupBalanceStat {
+  groupId: string;
+  label: string;
+  total: number;
+  maleCount: number;
+  femaleCount: number;
+  unassignedGenderCount: number;
+  leaderCount: number;
+  helperCount: number;
+  isGenderBalanced: boolean;
+  isLeaderBalanced: boolean;
+}
+
+export type RoleCategory = '생활' | '학습' | '환경' | '봉사';
+
+export interface ClassroomRole {
+  id: string;
+  name: string;
+  category: RoleCategory;
+  capacity: number;
+  description: string;
+}
+
+export interface RoleViolation {
+  anonId: number;
+  roleId: string;
+  reason: string;
+}
+
+export interface RoleVerificationResult {
+  isFeasible: boolean;
+  violations: RoleViolation[];
+  assignedCount: number;
+  totalStudents: number;
+  summary: string;
+}
+
+export interface RoleHistoryRecord {
+  id: string;
+  monthLabel: string;
+  savedAt: string;
+  className: string;
+  /** Map of anonId -> roleId */
+  assignments: Record<number, string>;
+  /** Snapshot of role names for readability even if roles are edited later */
+  roleNames: Record<string, string>;
+}
+
+export interface SeatCraftBackupPayload {
+  version: 2;
+  exportedAt: string;
+  includesRoster: boolean;
+  studentCount: number;
+  layout: ClassroomLayout;
+  constraints: SeatingConstraint[];
+  lockedSeats: LockedSeatMap;
+  roster?: LocalRosterMap;
+  seatingHistory: PreviousAssignmentRecord[];
+  roles: ClassroomRole[];
+  roleHistory: RoleHistoryRecord[];
+}
+
+export interface ClassProfileMeta {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClassProfileIndex {
+  activeProfileId: string;
+  profiles: ClassProfileMeta[];
+}
+
+export interface StudentRowHistoryStat {
+  anonId: number;
+  totalRecords: number;
+  frontCount: number;
+  middleCount: number;
+  backCount: number;
+  /** Average normalized row position (0 = very front, 1 = very back) */
+  avgNormalizedRow: number;
+  /** Positive score means this student sat in back rows frequently and deserves front priority */
+  frontPriorityScore: number;
+}
+
+export interface RepeatedPairStat {
+  studentA: number;
+  studentB: number;
+  count: number;
+}
+
+export interface SeatingFairnessReport {
+  monthsRecorded: number;
+  studentStats: StudentRowHistoryStat[];
+  /** Map of "minId-maxId" -> count of times paired/grouped together */
+  pairCounts: Record<string, number>;
+  topRepeatedPairs: RepeatedPairStat[];
+  /** Standard deviation of normalized row positions across students (0 = perfectly fair) */
+  rowSpreadIndex: number;
+}
+
+export interface StudentRoleHistoryStat {
+  anonId: number;
+  totalAssigned: number;
+  uniqueRoleCount: number;
+  repeatedRoleNames: string[];
+  recentRoleNames: string[];
+  unexperiencedRoleCount: number;
+}
+
+export interface RoleFairnessReport {
+  monthsRecorded: number;
+  studentStats: StudentRoleHistoryStat[];
+  avgUniqueRoles: number;
+}
+

@@ -263,15 +263,25 @@ export function resizeLayoutGrid(
         row: r,
         col: c,
         pairId: `P-${r}-${pairCol}`,
-        groupId: layout.mode === 'GROUPS' ? `G${groupNum}` : `C${pairCol}`,
+        groupId:
+          layout.mode === 'CUSTOM' && prev?.groupId
+            ? prev.groupId
+            : layout.mode === 'GROUPS' || layout.mode === 'CUSTOM'
+              ? `G${groupNum}`
+              : `C${pairCol}`,
         disabled: prev ? prev.disabled : false,
       });
     }
   }
 
-  const aisleAfterCols: number[] = [];
-  for (let c = 2; c < cols; c += 2) {
-    aisleAfterCols.push(c);
+  let aisleAfterCols: number[];
+  if (layout.mode === 'CUSTOM') {
+    aisleAfterCols = layout.aisleAfterCols.filter((c) => c >= 1 && c < cols);
+  } else {
+    aisleAfterCols = [];
+    for (let c = 2; c < cols; c += 2) {
+      aisleAfterCols.push(c);
+    }
   }
 
   return {
@@ -280,6 +290,44 @@ export function resizeLayoutGrid(
     cols,
     seats,
     aisleAfterCols,
+  };
+}
+
+/**
+ * Toggles an aisle separator after a given 1-indexed column (student perspective).
+ * Switches layout mode to CUSTOM when user customizes aisles.
+ */
+export function toggleLayoutAisle(layout: ClassroomLayout, afterCol: number): ClassroomLayout {
+  if (afterCol < 1 || afterCol >= layout.cols) return layout;
+  const exists = layout.aisleAfterCols.includes(afterCol);
+  const nextAisles = exists
+    ? layout.aisleAfterCols.filter((c) => c !== afterCol)
+    : [...layout.aisleAfterCols, afterCol].sort((a, b) => a - b);
+
+  return {
+    ...layout,
+    aisleAfterCols: nextAisles,
+  };
+}
+
+/**
+ * Paints a specific seat with a custom group ID (e.g., "G1".."G8") or clears it.
+ */
+export function paintSeatGroup(
+  layout: ClassroomLayout,
+  seatId: string,
+  groupId: string | undefined,
+): ClassroomLayout {
+  return {
+    ...layout,
+    seats: layout.seats.map((s) =>
+      s.seatId === seatId
+        ? {
+            ...s,
+            groupId,
+          }
+        : s,
+    ),
   };
 }
 

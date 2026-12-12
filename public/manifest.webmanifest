@@ -1,0 +1,19 @@
+{
+  "name": "SeatCraft — 학급 자리배치·모둠·1인 1역할 공정 배정기",
+  "short_name": "SeatCraft",
+  "description": "생활지도 제약조건 기반 Zero-PII 학급 자리배치, 모둠 편성, 1인 1역할 공정 배정기",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F6F4EE",
+  "theme_color": "#1F4A3C",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

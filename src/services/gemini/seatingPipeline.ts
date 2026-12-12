@@ -2,6 +2,7 @@ import type {
   AnonBalanceTagMap,
   ClassroomLayout,
   LocalRosterMap,
+  LockedSeatMap,
   PipelineSolveOutput,
   PreviousAssignmentRecord,
   SeatingCandidate,
@@ -20,6 +21,7 @@ import {
   extractAnonBalanceTags,
 } from '../privacy/localNameMapper';
 import { diagnoseConflicts, verifySeating } from '../solver/constraintVerifier';
+import { buildFrontPriorityMap } from '../solver/fairnessAnalytics';
 import { solveSeatingLocally } from '../solver/localFallbackSolver';
 import {
   createGeminiClient,
@@ -150,13 +152,24 @@ export async function solveSeatingPipeline(params: {
   constraints: SeatingConstraint[];
   previousHistory: PreviousAssignmentRecord[];
   roster: LocalRosterMap;
+  lockedSeats?: LockedSeatMap;
+  fairnessRotationEnabled?: boolean;
   apiKey?: string;
 }): Promise<PipelineSolveOutput> {
-  const { layout, studentIds, constraints, previousHistory, roster, apiKey } = params;
+  const {
+    layout,
+    studentIds,
+    constraints,
+    previousHistory,
+    roster,
+    lockedSeats = {},
+    fairnessRotationEnabled = false,
+    apiKey,
+  } = params;
   const anonTags: AnonBalanceTagMap = extractAnonBalanceTags(roster);
 
   // 1. Pre-flight deterministic mathematical conflict diagnosis
-  const preConflicts = diagnoseConflicts(layout, studentIds, constraints);
+  const preConflicts = diagnoseConflicts(layout, studentIds, constraints, lockedSeats);
   if (preConflicts.length > 0) {
     return {
       feasible: false,
@@ -177,14 +190,18 @@ export async function solveSeatingPipeline(params: {
       constraints,
       previousHistory,
       anonTags,
+      Date.now(),
+      lockedSeats,
+      fairnessRotationEnabled,
     );
     return {
       feasible: localResult.feasible,
       candidates: localResult.candidates,
       conflicts: localResult.conflicts,
       engineUsed: 'local-fallback',
-      notice:
-        '로컬 백트래킹 CSP 솔버로 위반 0건 후보안을 생성했습니다. (Gemini API 키 입력 시 Python code_execution 병행 검증 가능)',
+      notice: fairnessRotationEnabled
+        ? '로컬 백트래킹 CSP 솔버 + 장기 앞·뒷줄 공정성 자동 보정으로 위반 0건 후보안을 생성했습니다.'
+        : '로컬 백트래킹 CSP 솔버로 위반 0건 후보안을 생성했습니다. (Gemini API 키 입력 시 Python code_execution 병행 검증 가능)',
     };
   }
 
@@ -213,26 +230,37 @@ export async function solveSeatingPipeline(params: {
     groups: h.groups,
   }));
 
+  const frontPriorityMap = fairnessRotationEnabled
+    ? buildFrontPriorityMap(previousHistory, studentIds)
+    : {};
+  const preferFrontPriorityIds = Object.entries(frontPriorityMap)
+    .filter(([, score]) => score >= 0.25)
+    .sort(([, a], [, b]) => b - a)
+    .map(([id]) => Number(id));
+
   const anonymousInputPayload = {
     layoutMode: layout.mode,
     rows: layout.rows,
     cols: layout.cols,
     activeSeats,
     studentIds,
+    lockedSeats,
     constraints: enabledConstraints,
     previousAssignments: recentHistoryPayload,
     anonBalanceTags: anonTags,
+    ...(preferFrontPriorityIds.length > 0 ? { preferFrontPriorityIds } : {}),
   };
 
   // Hard Zero-PII assertion before sending to Gemini
   assertNoRealNamesInPayload(anonymousInputPayload, roster);
 
   const stage2Prompt = `반드시 Python code_execution으로 제약충족(백트래킹 또는 다중 시드 탐색) 알고리즘을 실행하여
-아래 좌석 좌표와 모든 HARD 제약을 위반 0건으로 만족하는 서로 다른 후보안 3개(planId: "A", "B", "C")를 생성해줘.
+아래 좌석 좌표와 모든 HARD 제약(및 lockedSeats 고정 좌석)을 위반 0건으로 만족하는 서로 다른 후보안 3개(planId: "A", "B", "C")를 생성해줘.
 실행하는 Python 코드 내에서 직접 모든 HARD 제약 위반 건수가 0인지 assert 검증하고, 모든 studentIds가 activeSeats에 중복 없이 1:1 배치되었는지 검증한 뒤 JSON으로 반환해줘.
 만약 모든 HARD 제약을 동시에 만족하는 해가 수학적으로 불가능하다면 feasible: false와 충돌하는 제약 ID 쌍 및 최소 완화안을 반환해줘.
 
 제약 규칙 정의:
+- lockedSeats: { seatId: anonId }로 지정된 학생은 반드시 해당 seatId에 정확히 고정 배치되어야 함.
 - PIN_ROWS: targets의 각 학생은 seat.row in params.rows 이어야 함.
 - SEPARATE_PAIR: targets 내 임의 두 학생의 좌석 (r1,c1), (r2,c2)에 대해 includeDiagonal!=false이면 max(|r1-r2|,|c1-c2|) > minDistance(기본1) 이어야 하며, 같은 pairId 및 (layoutMode=="GROUPS"일 때) 같은 groupId 금지.
 - PAIR_TOGETHER: targets[0], targets[1]은 layoutMode=="GROUPS"이면 같은 groupId, 아니면 같은 pairId(또는 같은 행 인접 열)여야 함.
@@ -273,6 +301,8 @@ ${JSON.stringify(anonymousInputPayload)}`;
         constraints,
         previousHistory,
         anonTags,
+        Date.now(),
+        lockedSeats,
       );
       if (localCheck.feasible) {
         return {
@@ -293,10 +323,11 @@ ${JSON.stringify(anonymousInputPayload)}`;
       };
     }
 
-    // 4. 100% Deterministic Client Re-verification of every Gemini candidate
+    // 4. 100% Deterministic Client Re-verification of every Gemini candidate (including lockedSeats)
     const verifiedCandidates: SeatingCandidate[] = [];
     const activeSeatIdSet = new Set(activeSeats.map((s) => s.seatId));
     const expectedStudentSet = new Set(studentIds);
+    const lockedEntries = Object.entries(lockedSeats).filter(([, id]) => expectedStudentSet.has(id));
 
     for (const plan of validated.plans) {
       const assignmentMap: Record<string, number> = {};
@@ -314,6 +345,15 @@ ${JSON.stringify(anonymousInputPayload)}`;
         }
         assignmentMap[entry.seatId] = entry.anonId;
         seenStudents.add(entry.anonId);
+      }
+
+      if (validMapping) {
+        for (const [lockedSeatId, lockedAnonId] of lockedEntries) {
+          if (assignmentMap[lockedSeatId] !== lockedAnonId) {
+            validMapping = false;
+            break;
+          }
+        }
       }
 
       if (!validMapping || seenStudents.size !== studentIds.length) {
@@ -350,6 +390,9 @@ ${JSON.stringify(anonymousInputPayload)}`;
         constraints,
         previousHistory,
         anonTags,
+        Date.now(),
+        lockedSeats,
+        fairnessRotationEnabled,
       );
       if (localTopUp.feasible) {
         const usedIds = new Set(verifiedCandidates.map((c) => c.planId));
@@ -407,6 +450,9 @@ ${JSON.stringify(anonymousInputPayload)}`;
       constraints,
       previousHistory,
       anonTags,
+      Date.now(),
+      lockedSeats,
+      fairnessRotationEnabled,
     );
     const errMsg = err instanceof Error ? err.message : 'API 호출 실패';
     return {

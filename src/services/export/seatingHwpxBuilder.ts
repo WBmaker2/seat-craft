@@ -3,7 +3,7 @@ import type {
   ClassroomLayout,
   LocalRosterMap,
   PageOrientation,
-  PerspectiveMode,
+  PerspectiveExportMode,
 } from '../../types/seating';
 import { buildContainerXml, buildSettingsXml, buildVersionXml } from './templates/containerXml';
 import { buildContentHpf } from './templates/contentHpf';
@@ -14,7 +14,7 @@ export interface BuildHwpxOptions {
   layout: ClassroomLayout;
   assignments: Record<string, number>;
   roster: LocalRosterMap;
-  perspective: PerspectiveMode;
+  perspective: PerspectiveExportMode;
   orientation?: PageOrientation;
   showNames?: boolean;
   subtitle?: string;
@@ -28,9 +28,13 @@ export async function buildSeatingHwpxBytes(options: BuildHwpxOptions): Promise<
   const orientation = options.orientation ?? 'LANDSCAPE';
   const showNames = options.showNames ?? true;
   const nowIso = new Date().toISOString();
-  const title = `${options.layout.className || '학급'} 좌석배치표 (${
-    options.perspective === 'STUDENT' ? '학생시점' : '교사시점'
-  })`;
+  const perspectiveTag =
+    options.perspective === 'BOTH'
+      ? '학생+교사 합본'
+      : options.perspective === 'STUDENT'
+        ? '학생시점'
+        : '교사시점';
+  const title = `${options.layout.className || '학급'} 좌석배치표 (${perspectiveTag})`;
 
   const zip = new JSZip();
 
@@ -66,7 +70,12 @@ export async function downloadSeatingHwpx(options: BuildHwpxOptions): Promise<vo
   const blob = new Blob([bytes as BlobPart], { type: 'application/hwp+zip' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  const viewTag = options.perspective === 'STUDENT' ? '학생시점' : '교사시점';
+  const viewTag =
+    options.perspective === 'BOTH'
+      ? '합본_학생교사2p'
+      : options.perspective === 'STUDENT'
+        ? '학생시점'
+        : '교사시점';
   const orientTag = (options.orientation ?? 'LANDSCAPE') === 'LANDSCAPE' ? '가로' : '세로';
   const safeClass = (options.layout.className || '학급').replace(/[^\w가-힣-]/g, '_');
   a.href = url;

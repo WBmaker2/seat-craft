@@ -79,6 +79,32 @@ dialog[data-drawer="right"]:modal {
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes revealCardPop {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.reveal-card[data-revealed='true'] {
+  animation: revealCardPop 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reveal-countdown-pop {
+  animation: revealCardPop 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reveal-card[data-revealed='true'],
+  .reveal-countdown-pop {
+    animation: none;
+  }
+}
+
 /* Clean A4 Print Layout */
 @media print {
   @page {

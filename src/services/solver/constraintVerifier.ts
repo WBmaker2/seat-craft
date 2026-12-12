@@ -3,6 +3,7 @@ import type {
   ClassroomLayout,
   ConflictDiagnosis,
   ConstraintViolation,
+  LockedSeatMap,
   PreviousAssignmentRecord,
   SeatCell,
   SeatingConstraint,
@@ -331,10 +332,75 @@ export function diagnoseConflicts(
   layout: ClassroomLayout,
   studentIds: number[],
   constraints: SeatingConstraint[],
+  lockedSeats: LockedSeatMap = {},
 ): ConflictDiagnosis[] {
   const conflicts: ConflictDiagnosis[] = [];
   const activeSeats = getActiveSeats(layout);
   const hardConstraints = constraints.filter((c) => c.enabled && c.priority === 'HARD');
+  const seatById = new Map<string, SeatCell>(layout.seats.map((s) => [s.seatId, s]));
+
+  // 0. Locked seat integrity & conflict checks
+  const lockedEntries = Object.entries(lockedSeats).filter(([, id]) => studentIds.includes(id));
+  const lockedSeatByStudent = new Map<number, SeatCell>();
+  for (const [seatId, anonId] of lockedEntries) {
+    const seat = seatById.get(seatId);
+    if (!seat || seat.disabled) {
+      conflicts.push({
+        constraintIds: [],
+        reason: `${anonId}번 학생이 비활성화된 빈자리(${seatId})에 잠금 고정되어 있습니다.`,
+        suggestion: `${seatId} 좌석의 잠금을 해제하거나 빈자리를 다시 활성화해 주세요.`,
+        recommendedAction: {
+          type: 'UNLOCK_SEATS',
+          seatIds: [seatId],
+          label: `${seatId} 잠금 해제 후 재탐색`,
+        },
+      });
+      continue;
+    }
+    lockedSeatByStudent.set(anonId, seat);
+  }
+
+  for (const c of hardConstraints) {
+    if (c.type === 'PIN_ROWS') {
+      const allowedRows = new Set(c.params.rows ?? [1]);
+      for (const anonId of c.targets) {
+        const lockedSeat = lockedSeatByStudent.get(anonId);
+        if (lockedSeat && !allowedRows.has(lockedSeat.row)) {
+          conflicts.push({
+            constraintIds: [c.id],
+            reason: `${anonId}번이 ${lockedSeat.seatId}(${lockedSeat.row}행)에 좌석 잠금되어 있어 필수 행 고정(${[...allowedRows].join('·')}행)과 충돌합니다.`,
+            suggestion: `${lockedSeat.seatId} 좌석 잠금을 해제하거나 행 고정 조건을 수정해 주세요.`,
+            recommendedAction: {
+              type: 'UNLOCK_SEATS',
+              seatIds: [lockedSeat.seatId],
+              label: `${lockedSeat.seatId} 잠금 해제 후 재탐색`,
+            },
+          });
+        }
+      }
+    } else if (c.type === 'SEPARATE_PAIR') {
+      for (let i = 0; i < c.targets.length; i++) {
+        for (let j = i + 1; j < c.targets.length; j++) {
+          const a = c.targets[i];
+          const b = c.targets[j];
+          const sA = lockedSeatByStudent.get(a);
+          const sB = lockedSeatByStudent.get(b);
+          if (sA && sB && isPairViolatingSeparation(sA, sB, layout.mode, c.params)) {
+            conflicts.push({
+              constraintIds: [c.id],
+              reason: `좌석 잠금된 ${a}번(${sA.seatId})과 ${b}번(${sB.seatId})이 필수 분리 조건을 위반하는 위치에 고정되어 있습니다.`,
+              suggestion: '두 학생 중 한 명의 좌석 잠금을 해제해 주세요.',
+              recommendedAction: {
+                type: 'UNLOCK_SEATS',
+                seatIds: [sB.seatId],
+                label: `${sB.seatId} 잠금 해제 후 재탐색`,
+              },
+            });
+          }
+        }
+      }
+    }
+  }
 
   // 1. Total seat capacity check
   if (studentIds.length > activeSeats.length) {
@@ -372,6 +438,11 @@ export function diagnoseConflicts(
             constraintIds: [...existing.constraintIds],
             reason: `${anonId}번 학생에게 서로 겹치지 않는 행 고정 조건이 중복 지정되었습니다.`,
             suggestion: `${anonId}번의 행 고정 조건 중 하나를 삭제하거나 허용 행 범위를 넓혀주세요.`,
+            recommendedAction: {
+              type: 'RELAX_TO_SOFT',
+              constraintIds: [c.id],
+              label: '중복 행 고정 1건 SOFT 완화 후 재탐색',
+            },
           });
         }
       }
@@ -419,10 +490,26 @@ export function diagnoseConflicts(
 
     if (pinnedStudents.length > capacity) {
       const rowLabel = subset.length === 1 ? `${subset[0]}행` : `${subset.join('·')}행`;
+      const nextRow = Math.max(...subset) + 1;
+      const canExpandRow = nextRow <= layout.rows;
       conflicts.push({
         constraintIds: [...involvedIds],
         reason: `${rowLabel} 활성 좌석은 ${capacity}석뿐인데 필수 고정된 학생이 ${pinnedStudents.length}명(${pinnedStudents.map((n) => `${n}번`).join(', ')})으로 초과했습니다.`,
-        suggestion: `일부 학생의 앞줄 고정 범위를 ${Math.max(...subset) + 1}행까지 확장하거나 우선순위를 [선호(SOFT)]로 완화해 주세요.`,
+        suggestion: canExpandRow
+          ? `일부 학생의 앞줄 고정 범위를 ${nextRow}행까지 확장하거나 우선순위를 [선호(SOFT)]로 완화해 주세요.`
+          : '해당 행 고정 제약의 우선순위를 [선호(SOFT)]로 완화해 주세요.',
+        recommendedAction: canExpandRow
+          ? {
+              type: 'EXPAND_PIN_ROWS',
+              constraintIds: [...involvedIds],
+              targetRows: [...subset, nextRow],
+              label: `${nextRow}행까지 허용 범위 확장 후 재탐색`,
+            }
+          : {
+              type: 'RELAX_TO_SOFT',
+              constraintIds: [...involvedIds],
+              label: '해당 행 고정 SOFT 완화 후 재탐색',
+            },
       });
     }
   }
@@ -447,6 +534,11 @@ export function diagnoseConflicts(
         constraintIds: [c.id, sepId],
         reason: `${a}번과 ${b}번이 동시에 [짝꿍/같은 모둠]과 [분리] 필수 제약에 모두 포함되어 모순됩니다.`,
         suggestion: '두 제약 중 하나를 삭제하거나 비활성화해 주세요.',
+        recommendedAction: {
+          type: 'RELAX_TO_SOFT',
+          constraintIds: [c.id],
+          label: '짝꿍 제약을 선호(SOFT)로 완화 후 재탐색',
+        },
       });
     }
 
@@ -460,6 +552,11 @@ export function diagnoseConflicts(
             constraintIds: [c.id, ...rowsA.constraintIds, ...rowsB.constraintIds],
             reason: `${a}번과 ${b}번을 짝꿍으로 배치해야 하지만 서로 다른 행에 필수 고정되어 있습니다.`,
             suggestion: '두 학생의 허용 행이 최소 1개 이상 겹치도록 조정해 주세요.',
+            recommendedAction: {
+              type: 'RELAX_TO_SOFT',
+              constraintIds: [c.id],
+              label: '짝꿍 제약을 선호(SOFT)로 완화 후 재탐색',
+            },
           });
         }
       }
